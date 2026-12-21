@@ -100,6 +100,9 @@ pub fn show(app: &AppHandle, kind: Kind) {
         // 透明にしておく。不透明だと、ページを読み込むまで白く光る
         .transparent(true)
         .focused(takes_focus)
+        // `focused(false)` が効くのは作るときだけで、隠して作ったものをあとで `show` すると
+        // アクティブになってしまう。「あと N 分」は、そもそもアクティブになれないようにする
+        .focusable(kind == Kind::Alert)
         // 起動したままのアプリは自分を前に出せないことが多く、macOS では最初のクリックが
         // ウィンドウを前に出すだけで終わってしまう。OK の 1 回目のクリックを効かせる
         .accept_first_mouse(true)
