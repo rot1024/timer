@@ -84,6 +84,15 @@ pub fn pause_music() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn resume_music() {}
 
+/// タイトルバーとウィンドウの枠の色（赤、緑、青）を変える。None なら元に戻す。Windows 11 だけで効く
+#[cfg(target_os = "windows")]
+pub fn tint_title_bar(window: &tauri::WebviewWindow, color: Option<[u8; 3]>) {
+    imp::tint_title_bar(window, color);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn tint_title_bar(_window: &tauri::WebviewWindow, _color: Option<[u8; 3]>) {}
+
 /// 一覧の開閉と向き。Windows だけで使う
 #[derive(Clone, Copy)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

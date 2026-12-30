@@ -17,7 +17,7 @@ use serde::Serialize;
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State,
-    WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    UserAttentionType, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use timer_core::countdown::{ceil_secs, Session};
 use timer_core::export;
@@ -55,6 +55,7 @@ const DAY_START_CHOICES: [u32; 6] = [0, 3, 5, 8, 10, 12];
 /// 後ろに、鳴らすときと、することが付く（`sound:time-up:choose`）
 const MENU_SOUND: &str = "sound:";
 const MENU_REPEAT_SOUND: &str = "repeat-sound";
+const MENU_COVER_SCREEN: &str = "cover-screen";
 const CHIMES: [(Chime, &str); 2] = [(Chime::TimeUp, "time-up"), (Chime::RestOver, "rest-over")];
 const MENU_RELEASE_KEEP: &str = "release-keep";
 const MENU_RELEASE_TIME: &str = "release-time";
@@ -80,6 +81,10 @@ const TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// 「あと 5 分だけ」の長さ
 const EXTENSION: Duration = Duration::from_secs(5 * 60);
 
+/// 光らせるときの、タイトルバーの色（赤、緑、青）。`src/main.css` の `--glow` と同じにする
+const GLOW_WORK: [u8; 3] = [0xff, 0xb0, 0x20];
+const GLOW_REST: [u8; 3] = [0x3d, 0xdc, 0x97];
+
 /// 線を引いている途中に全画面の表示が割り込まないように、ペンやマウスがこれだけ離れるのを待つ
 const POINTER_REST: Duration = Duration::from_millis(700);
 /// 描き続けていても、これだけ待ったら出す
@@ -95,13 +100,15 @@ struct Inner {
     work: Work,
     settings: Settings,
     /// 最後にページへ送った表示。変わったときだけ送る
-    shown: Option<(Mode, TimerState, u64)>,
+    shown: Option<(Mode, TimerState, u64, bool)>,
     /// 最後にページへ知らせた、記録に失敗しているかどうか
     shown_failed: bool,
     /// 一覧を開いたときの位置
     opened: Option<Opened>,
-    /// 出しているか、これから出す全画面の表示
+    /// 知らせているか、これから知らせること
     alert: Option<overlay::Alert>,
+    /// `alert` を、全画面の表示の代わりに、メインのウィンドウを光らせて知らせているか
+    glowing: bool,
 }
 
 struct Opened {
@@ -122,6 +129,8 @@ struct Snapshot {
     remaining: u64,
     progress: f64,
     can_edit: bool,
+    /// 知らせるために、ウィンドウを光らせるか
+    glow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -134,7 +143,7 @@ enum Mode {
 }
 
 impl Inner {
-    /// 出している全画面の表示が、今の状態に合っているか
+    /// 知らせていることが、今の状態に合っているか
     fn alert_is_current(&self, alert: overlay::Alert) -> bool {
         let work = &self.work;
         match alert {
@@ -161,6 +170,7 @@ impl Inner {
             remaining: ceil_secs(countdown.remaining(now)),
             progress: countdown.progress(now),
             can_edit: mode == Mode::Work && countdown.can_edit(),
+            glow: self.glowing && self.alert.is_some(),
         }
     }
 }
@@ -169,33 +179,49 @@ impl Inner {
 /// ウィンドウの操作は、ロックを放してからする（メインスレッドを待つ操作がロックを待って止まらないように）
 fn update<T>(app: &AppHandle, f: impl FnOnce(&mut Work, SystemTime) -> T) -> (T, Snapshot) {
     let now = SystemTime::now();
-    let (value, snapshot, changed, board_changed, music, close_alert) = with_inner(app, |inner| {
-        let was_resting = inner.work.rest().is_some();
-        let value = f(&mut inner.work, now);
-        let snapshot = inner.snapshot(now);
-        let key = (snapshot.mode, snapshot.state, snapshot.remaining);
-        let changed = inner.shown != Some(key);
-        inner.shown = Some(key);
-        let failed = inner.work.failed();
-        let board_changed = inner.work.take_dirty() || inner.shown_failed != failed;
-        inner.shown_failed = failed;
-        let music = match (was_resting, inner.work.rest().is_some()) {
-            (false, true) => inner
-                .settings
-                .pause_music()
-                .then_some(music::Command::Pause),
-            (true, false) if inner.work.working() => Some(music::Command::Resume),
-            (true, false) => Some(music::Command::Forget),
-            _ => None,
-        };
-        let close_alert = inner
-            .alert
-            .is_some_and(|alert| !inner.alert_is_current(alert));
-        if close_alert {
-            inner.alert = None;
-        }
-        (value, snapshot, changed, board_changed, music, close_alert)
-    });
+    let (value, snapshot, changed, glow, board_changed, music, close_alert) =
+        with_inner(app, |inner| {
+            let was_resting = inner.work.rest().is_some();
+            let value = f(&mut inner.work, now);
+            let close_alert = inner
+                .alert
+                .is_some_and(|alert| !inner.alert_is_current(alert));
+            if close_alert {
+                inner.alert = None;
+            }
+            let snapshot = inner.snapshot(now);
+            let key = (
+                snapshot.mode,
+                snapshot.state,
+                snapshot.remaining,
+                snapshot.glow,
+            );
+            let changed = inner.shown != Some(key);
+            let glowed = inner.shown.is_some_and(|(.., glow)| glow);
+            let glow = (glowed != snapshot.glow).then_some(snapshot.glow);
+            inner.shown = Some(key);
+            let failed = inner.work.failed();
+            let board_changed = inner.work.take_dirty() || inner.shown_failed != failed;
+            inner.shown_failed = failed;
+            let music = match (was_resting, inner.work.rest().is_some()) {
+                (false, true) => inner
+                    .settings
+                    .pause_music()
+                    .then_some(music::Command::Pause),
+                (true, false) if inner.work.working() => Some(music::Command::Resume),
+                (true, false) => Some(music::Command::Forget),
+                _ => None,
+            };
+            (
+                value,
+                snapshot,
+                changed,
+                glow,
+                board_changed,
+                music,
+                close_alert,
+            )
+        });
 
     if let Some(command) = music {
         music::send(command);
@@ -211,6 +237,16 @@ fn update<T>(app: &AppHandle, f: impl FnOnce(&mut Work, SystemTime) -> T) -> (T,
         let _ = app.emit_to(MAIN, "timer", snapshot.clone());
         if let Some(window) = app.get_webview_window(MAIN) {
             let _ = window.set_progress_bar(progress_bar(&snapshot));
+            if let Some(glow) = glow {
+                // 裏に回っていても気づけるように、タスクバーのアイコンも点滅させる
+                let attention = glow.then_some(UserAttentionType::Critical);
+                let _ = window.request_user_attention(attention);
+                let color = match snapshot.mode {
+                    Mode::Rest => GLOW_REST,
+                    Mode::Work | Mode::Overtime => GLOW_WORK,
+                };
+                platform::tint_title_bar(&window, glow.then_some(color));
+            }
         }
     }
     if board_changed {
@@ -770,6 +806,11 @@ fn settings_menu(app: &AppHandle) -> Vec<Entry> {
         ),
         Entry::Separator,
         pomodoro_menu(&settings),
+        Entry::check(
+            MENU_COVER_SCREEN,
+            text::cover_screen(),
+            settings.cover_screen(),
+        ),
         sound_menu(&settings),
         Entry::submenu(text::idle(), idle.into()),
         Entry::submenu(text::day_start(), day_start.into()),
@@ -794,12 +835,13 @@ fn overlay_done(window: tauri::WebviewWindow) {
     let _ = window.close();
 }
 
-/// 「時間です」の OK。全部のディスプレイの表示を閉じて、音を止める
+/// 「時間です」の OK。全部のディスプレイの表示を閉じるか、光るのをやめて、音を止める
 #[tauri::command]
 fn dismiss_alert(app: AppHandle) {
     with_inner(&app, |inner| inner.alert = None);
     overlay::close(&app, overlay::Class::Alert);
     sound::stop();
+    update(&app, |_, _| ());
 }
 
 /// OS のアクセントカラー（`#rrggbb`）。取れない OS では null で、ページの既定の色を使う
@@ -994,6 +1036,7 @@ fn spawn_ticker(app: AppHandle) {
 
             if tick.finished {
                 with_inner(&app, |inner| {
+                    inner.glowing = false;
                     inner.alert = Some(if inner.work.rest().is_some() {
                         overlay::Alert::Rest
                     } else if inner.work.waiting_for_break() {
@@ -1005,9 +1048,11 @@ fn spawn_ticker(app: AppHandle) {
                 waiting_since = Some(Instant::now());
             } else if let Some(minutes) = tick.warning {
                 let app2 = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    overlay::show(&app2, overlay::Kind::Warning { minutes });
-                });
+                if with_inner(&app, |inner| inner.settings.cover_screen()) {
+                    let _ = app.run_on_main_thread(move || {
+                        overlay::show(&app2, overlay::Kind::Warning { minutes });
+                    });
+                }
             }
 
             if platform::pointer_down() {
@@ -1023,7 +1068,7 @@ fn spawn_ticker(app: AppHandle) {
     });
 }
 
-/// 時間が来たことを、全画面で知らせる。待っている間に状態が変わっていたら出さない
+/// 時間が来たことを、全画面の表示か、メインのウィンドウを光らせて知らせる。待っている間に状態が変わっていたら出さない
 fn show_alert(app: &AppHandle) {
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -1040,7 +1085,13 @@ fn show_alert(app: &AppHandle) {
                 &settings.sound(chime),
                 settings.repeat_sound(),
             );
-            overlay::show(&app2, overlay::Kind::Alert(alert));
+            let cover = settings.cover_screen();
+            with_inner(&app2, |inner| inner.glowing = !cover);
+            if cover {
+                overlay::show(&app2, overlay::Kind::Alert(alert));
+            } else {
+                update(&app2, |_, _| ());
+            }
         }
     });
 }
@@ -1229,6 +1280,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
     } else if let Some(id) = id.strip_prefix(MENU_SOUND) {
         on_sound_menu(app, id);
+    } else if id == MENU_COVER_SCREEN {
+        configure(app, |s| s.cover_screen = Some(!s.cover_screen()));
     } else if id == MENU_REPEAT_SOUND {
         configure(app, |s| s.repeat_sound = Some(!s.repeat_sound()));
     } else if id == MENU_TOP_MOST {
@@ -1376,6 +1429,7 @@ pub fn run() {
                 shown_failed: false,
                 opened: None,
                 alert: None,
+                glowing: false,
             })));
             build_main_window(handle, &settings)?;
             // 作れなければ、標準のメニューを出す
@@ -1487,6 +1541,14 @@ mod text {
             "最初から入っている音"
         } else {
             "Built-in sound"
+        }
+    }
+
+    pub fn cover_screen() -> &'static str {
+        if is_japanese() {
+            "画面いっぱいに知らせる"
+        } else {
+            "Cover the screen for alerts"
         }
     }
 

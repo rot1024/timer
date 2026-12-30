@@ -11,6 +11,8 @@ type Snapshot = {
   remaining: number;
   progress: number;
   canEdit: boolean;
+  /** 時間が来たことを、画面を覆わずに、このウィンドウを光らせて知らせる */
+  glow: boolean;
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -37,7 +39,15 @@ function render(snapshot: Snapshot) {
   remain.classList.toggle("editable", snapshot.canEdit);
   progress.style.width = `${snapshot.progress * 100}%`;
   toggle.textContent = toggleLabel(snapshot);
-  reset.textContent = snapshot.mode === "rest" ? text.endRest : text.reset;
+  reset.textContent = resetLabel(snapshot.mode);
+  document.body.classList.toggle("glow", snapshot.glow);
+  document.body.classList.toggle("resting", snapshot.mode === "rest");
+}
+
+function resetLabel(mode: Snapshot["mode"]): string {
+  if (mode === "rest") return text.endRest;
+  // 休憩するか、もう少し続けるかを選ぶ。全画面の表示と同じ
+  return mode === "overtime" ? text.extend : text.reset;
 }
 
 function toggleLabel({ mode, state }: Snapshot): string {
@@ -95,8 +105,23 @@ edit.addEventListener("keydown", (event) => {
   event.preventDefault();
 });
 
-toggle.addEventListener("click", async () => render(await invoke<Snapshot>("toggle")));
-reset.addEventListener("click", async () => render(await invoke<Snapshot>("reset")));
+// 休憩するか続けるかを選んだあとの表示は、"timer" のイベントで届く
+toggle.addEventListener("click", async () => {
+  if (current?.mode === "overtime") await invoke("take_break");
+  else render(await invoke<Snapshot>("toggle"));
+});
+reset.addEventListener("click", async () => {
+  if (current?.mode === "overtime") await invoke("extend_work");
+  else render(await invoke<Snapshot>("reset"));
+});
+
+// 光っているときは、どこかを押せば止まる。休憩するかどうかだけは、選ぶまで光らせておく
+document.addEventListener("click", (event) => {
+  if (!current?.glow || current.mode === "overtime") return;
+  if (!toggle.contains(event.target as Node) && !reset.contains(event.target as Node)) {
+    void invoke("dismiss_alert");
+  }
+});
 
 // WebView の右クリックメニューの代わりに、設定のメニューを出す。TODO や工程の行の上では、その行のメニューにする
 document.addEventListener("contextmenu", (event) => {

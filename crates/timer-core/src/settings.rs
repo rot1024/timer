@@ -43,6 +43,8 @@ pub struct Settings {
     pub rest_over_sound: Option<String>,
     /// 音を、止めるまで繰り返すか。未設定なら繰り返さない（席を外している間、鳴り続けないように）
     pub repeat_sound: Option<bool>,
+    /// 時間が来たことなどを、画面いっぱいに知らせるか。しないなら、メインのウィンドウを光らせる。未設定ならする
+    pub cover_screen: Option<bool>,
 }
 
 /// 音を鳴らすとき
@@ -82,6 +84,10 @@ impl Settings {
             Chime::TimeUp => self.time_up_sound = file,
             Chime::RestOver => self.rest_over_sound = file,
         }
+    }
+
+    pub fn cover_screen(&self) -> bool {
+        self.cover_screen.unwrap_or(true)
     }
 
     pub fn repeat_sound(&self) -> bool {
@@ -179,6 +185,7 @@ mod tests {
         assert_eq!(countdown.reset_duration(), Duration::from_secs(1));
         assert_eq!(settings.sound(Chime::TimeUp), Sound::BuiltIn);
         assert!(!settings.repeat_sound());
+        assert!(settings.cover_screen());
     }
 
     #[test]

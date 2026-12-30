@@ -3,7 +3,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT,
+    DWMWA_TEXT_COLOR,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -217,6 +220,32 @@ unsafe extern "system" fn page_proc(
             next()
         }
         _ => next(),
+    }
+}
+
+pub fn tint_title_bar(window: &tauri::WebviewWindow, color: Option<[u8; 3]>) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // COLORREF は 0x00BBGGRR
+    let (back, text) = match color {
+        Some([r, g, b]) => (u32::from_le_bytes([r, g, b, 0]), 0),
+        None => (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
+    };
+    for (attribute, value) in [
+        (DWMWA_CAPTION_COLOR, back),
+        (DWMWA_BORDER_COLOR, back),
+        (DWMWA_TEXT_COLOR, text),
+    ] {
+        // SAFETY: どれも COLORREF 1 つを受け取る。対応していない Windows では失敗するだけ
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd.0),
+                attribute,
+                (&raw const value).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
