@@ -158,6 +158,7 @@ struct TaskRow {
 
 /// 目安にする、終わったもの 1 つ
 struct Sample {
+    task: i64,
     step: i64,
     title: String,
     /// 1 ページの時間か、工程全体の時間か
@@ -226,6 +227,7 @@ impl Book {
         for step in &self.steps {
             let mut push = |paged: bool, (millis, last): (i64, &str)| {
                 samples.push(Sample {
+                    task: step.task,
                     step: step.id,
                     title: step.title.clone(),
                     paged,
@@ -292,7 +294,24 @@ impl Book {
         step.done || self.done_pages.contains(&(step.id, page))
     }
 
+    /// 工程の顔ぶれが似ているか。少ないほうの工程の半分より多くが、もう一方にもあること。
+    /// 「仕上げ」のような名前は、まったく違う作業でも同じになるので、名前だけでは比べない
+    fn alike(&self, a: i64, b: i64) -> bool {
+        let titles = |task: i64| -> HashSet<&str> {
+            let steps = self.steps.iter().filter(|s| s.task == task);
+            steps.map(|s| s.title.as_str()).collect()
+        };
+        let (a, b) = (titles(a), titles(b));
+        a.intersection(&b).count() * 2 > a.len().min(b.len())
+    }
+
     fn estimate(&self, step: &StepRow, samples: &[Sample]) -> Option<Estimate> {
+        let alike: HashSet<i64> = self
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .filter(|&task| task != step.task && self.alike(task, step.task))
+            .collect();
         let same = |s: &&Sample| s.title == step.title && s.paged == step.pages.is_some();
         let pick = |rushed: bool| {
             let mut values: Vec<i64> = samples
@@ -305,7 +324,7 @@ impl Book {
                     samples
                         .iter()
                         .filter(same)
-                        .filter(|s| s.step != step.id && (rushed || !s.rushed))
+                        .filter(|s| alike.contains(&s.task) && (rushed || !s.rushed))
                         .take(PAST_SAMPLES)
                         .map(|s| s.millis),
                 );
@@ -953,6 +972,35 @@ mod tests {
         t.conn
             .execute("UPDATE steps SET done_at = 1 WHERE id = ?1", [step])
             .unwrap();
+    }
+
+    #[test]
+    fn ignores_the_same_name_in_a_different_kind_of_work() {
+        let t = tracker(1);
+        let steps = |from: i64, task: i64, titles: &[&str]| {
+            for (id, title) in (from..).zip(titles) {
+                t.conn
+                    .execute(
+                        "INSERT INTO steps (id, task_id, title, position, per_page) VALUES (?1, ?2, ?3, 9, 0)",
+                        params![id, task, title],
+                    )
+                    .unwrap();
+            }
+        };
+        steps(12, 1, &["ペン入れ", "仕上げ"]);
+        work(&t, 13, None, at(1, 0), 20);
+        finish_step(&t, 13);
+        t.conn
+            .execute_batch(
+                "INSERT INTO tasks (id, title, position, created_at) VALUES (2, 'イラスト', 0, 0), (3, 'マンガ', 0, 0);",
+            )
+            .unwrap();
+        steps(20, 2, &["ラフ", "線画", "塗り", "仕上げ"]);
+        steps(30, 3, &["プロット", "下書き", "ペン入れ", "仕上げ"]);
+        let r = review(&t, 2, at(2, 0));
+        assert_eq!(r.remaining, None);
+        assert_eq!(r.unknown, ["ラフ", "線画", "塗り", "仕上げ"]);
+        assert_eq!(review(&t, 3, at(2, 0)).remaining.unwrap().mean, 20 * 60);
     }
 
     #[test]
