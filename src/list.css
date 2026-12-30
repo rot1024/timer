@@ -275,14 +275,26 @@ body > * {
   flex-direction: column;
 }
 
-#new-task {
+#add-row {
   flex: none;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+}
+
+#wave-open {
+  margin-right: 10px;
+}
+
+#new-task {
+  flex: 1;
+  min-width: 0;
   height: 48px;
   /* 行の作業名と、左をそろえる */
-  padding: 0 20px 0 46px;
+  padding: 0 10px 0 46px;
   border: 0;
   outline: none;
-  background: var(--surface);
+  background: none;
   color: var(--fore);
   font: inherit;
   font-size: 11pt;
@@ -292,7 +304,7 @@ body > * {
   color: color-mix(in srgb, var(--fore), var(--surface) 36%);
 }
 
-#new-task:focus {
+#add-row:has(#new-task:focus) {
   box-shadow: inset 0 -2px var(--accent);
 }
 
@@ -506,7 +518,7 @@ body > * {
 }
 
 /* 振り返り */
-.wave-open > :is(#steps-head, #steps-progress, #steps-tabs, #new-task, #page-bar),
+.wave-open > :is(#steps-head, #steps-progress, #steps-tabs, #add-row, #page-bar),
 .wave-open #scroll > :not(#wave) {
   display: none;
 }

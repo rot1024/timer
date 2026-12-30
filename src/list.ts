@@ -80,6 +80,7 @@ const ICONS = {
   chevron: "M6 9.5l6 6 6-6",
   back: "M14.5 6l-6 6 6 6",
   next: "M9.5 6l6 6-6 6",
+  chart: "M6 19v-6M12 19V5M18 19v-9",
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -577,6 +578,7 @@ function renderSteps() {
   );
   list.classList.toggle("wave-open", waveOpen);
   $("wave-head").hidden = !waveOpen;
+  $("wave-open").hidden = steps !== null;
   renderWave(waveOpen ? wave : null, board?.dailyLimit ?? 0);
   if (!steps) return;
 
@@ -782,6 +784,7 @@ function moveWave(days: number) {
 }
 
 workToday.addEventListener("click", () => void openWave());
+$("wave-open").addEventListener("click", () => void openWave());
 $("wave-back").addEventListener("click", () => {
   waveOpen = false;
   void refresh();
@@ -981,6 +984,8 @@ export async function startList() {
   startReview();
   $("tab-review").textContent = text.review;
   label($("export"), text.export);
+  setIcon($("wave-open"), "chart");
+  label($("wave-open"), text.wave);
   $("wave-title").textContent = text.wave;
   setIcon($("wave-back"), "back");
   label($("wave-back"), text.back);
@@ -1011,7 +1016,6 @@ export async function startList() {
     showNotice(text.deleted, () => void invoke("restore_step", { id })),
   );
   await listen<number>("open-steps", ({ payload: id }) => void openSteps(id));
-  await listen("open-wave", () => void openWave());
   // 日付が変わったあとに戻ってきたら、折りたたむ範囲を直す
   window.addEventListener("focus", () => void refresh());
   await refresh();

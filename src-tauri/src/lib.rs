@@ -45,7 +45,6 @@ const LIMIT_CHOICES: [u64; 6] = [0, 4, 6, 8, 10, 12];
 const MENU_IDLE: &str = "idle:";
 /// 無操作で止めるまでの分。0 は止めない
 const IDLE_CHOICES: [u64; 6] = [0, 3, 5, 10, 15, 30];
-const MENU_WAVE: &str = "wave";
 /// CSV に書き出す。後ろに [`Export::menu_id`] の形で、種類と範囲が付く
 const MENU_EXPORT: &str = "export:";
 /// 後ろに時刻が付く
@@ -795,6 +794,11 @@ fn settings_menu(app: &AppHandle) -> Vec<Entry> {
     let mut entries = vec![
         Entry::check(MENU_TOP_MOST, text::top_most(), settings.top_most),
         Entry::check(
+            MENU_COVER_SCREEN,
+            text::cover_screen(),
+            settings.cover_screen(),
+        ),
+        Entry::check(
             MENU_TIMER_AT_BOTTOM,
             text::timer_at_bottom(),
             settings.timer_at_bottom,
@@ -806,18 +810,12 @@ fn settings_menu(app: &AppHandle) -> Vec<Entry> {
         ),
         Entry::Separator,
         pomodoro_menu(&settings),
-        Entry::check(
-            MENU_COVER_SCREEN,
-            text::cover_screen(),
-            settings.cover_screen(),
-        ),
         sound_menu(&settings),
         Entry::submenu(text::idle(), idle.into()),
         Entry::submenu(text::day_start(), day_start.into()),
     ];
     if with_inner(app, |inner| inner.work.tracker().is_some()) {
         entries.push(Entry::Separator);
-        entries.push(Entry::item(MENU_WAVE, text::wave()));
         entries.push(Entry::submenu(text::export(), export_menu(Scope::All)));
     }
     entries
@@ -1272,9 +1270,7 @@ fn show_error(app: &AppHandle, error: &str) {
 
 /// メニューの項目を選んだ
 fn on_menu(app: &AppHandle, id: &str) {
-    if id == MENU_WAVE {
-        let _ = app.emit_to(MAIN, "open-wave", ());
-    } else if id.starts_with(MENU_EXPORT) {
+    if id.starts_with(MENU_EXPORT) {
         if let Some(what) = Export::from_menu_id(id) {
             export(app, what);
         }
@@ -1698,14 +1694,6 @@ mod text {
             "振り返り"
         } else {
             "Review"
-        }
-    }
-
-    pub fn wave() -> &'static str {
-        if is_japanese() {
-            "日ごとの記録"
-        } else {
-            "Day by day"
         }
     }
 
