@@ -1,4 +1,5 @@
-// 一覧の色と並び順の計算
+// 一覧の色と並び順、時間の書き方
+import { text } from "./i18n";
 
 type Vec3 = readonly [number, number, number];
 
@@ -67,7 +68,20 @@ export function formatSpent(seconds: number): string {
   return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
 }
 
-/** ここより前に完了したものは折りたたむ（昨日の 0 時） */
-export function recentSince(now: Date): number {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+/** `45分`、`3.8時間`、`16時間` */
+export function formatHours(seconds: number): string {
+  if (seconds < 3600) return text.minutes(Math.round(seconds / 60));
+  const hours = seconds / 3600;
+  return text.hours(String(hours < 9.95 ? Number(hours.toFixed(1)) : Math.round(hours)));
+}
+
+/** `16〜19時間`。1 時間より短い側があれば、分で出す */
+export function formatRange(low: number, high: number): string {
+  if (high < 3600) {
+    const [from, to] = [Math.floor(low / 60), Math.ceil(high / 60)];
+    return from === to ? text.minutes(to) : text.minutesRange(from, to);
+  }
+  const digits = high < 9.95 * 3600 ? 1 : 0;
+  const [from, to] = [low, high].map((v) => String(Number((v / 3600).toFixed(digits))));
+  return from === to ? text.hours(to!) : text.hoursRange(from!, to!);
 }

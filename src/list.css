@@ -39,8 +39,27 @@
   overflow-wrap: anywhere;
 }
 
+/* 工程があるときは、作業名と工程を 1 行ずつにする */
+#work-title.stepped #work-text {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 17px;
+}
+
+#work-step {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9pt;
+  line-height: 15px;
+}
+
+#work-step,
 #work-title.empty,
 #work-spent,
+#work-today,
 .work input::placeholder {
   color: color-mix(in srgb, var(--fore), var(--back) 32%);
 }
@@ -109,8 +128,40 @@
   background: var(--secondary-hover);
 }
 
-#work-spent {
+/* 上がこの作業、下が今日の合計 */
+.times {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
+}
+
+.times :empty {
+  display: none;
+}
+
+#work-spent.resting {
+  color: var(--fore);
+}
+
+#work-today {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 8.5pt;
+  cursor: pointer;
+}
+
+#work-today:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+#work-today.over {
+  color: light-dark(#a32d2d, #ff9c9c);
 }
 
 input {
@@ -281,6 +332,555 @@ body > * {
   overflow-wrap: anywhere;
 }
 
+/* 続きからやる工程 */
+.row .step {
+  display: block;
+  font-size: 9pt;
+  line-height: 16px;
+}
+
+/* 工程の画面 */
+
+#steps-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 14px 0 12px;
+  background: var(--surface);
+  font-size: 9.5pt;
+}
+
+#steps-tabs button,
+#page-bar button {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  cursor: pointer;
+}
+
+#steps-tabs button:hover {
+  background: var(--track);
+}
+
+#steps-tabs button[aria-pressed="true"] {
+  background: var(--track);
+  font-weight: 600;
+}
+
+#steps-tabs #page-count {
+  margin-left: auto;
+  padding: 0 4px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+#page-count-edit {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--accent);
+  outline: none;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+}
+
+/* 振り返り */
+.wave-open > :is(#steps-head, #steps-tabs, #new-task, #page-bar),
+.wave-open #scroll > :not(#wave) {
+  display: none;
+}
+
+#wave-title {
+  font-size: 11pt;
+  font-weight: 600;
+}
+
+#review,
+#wave {
+  padding: 14px 16px 20px;
+  font-size: 10pt;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+#review p,
+#review h2 {
+  margin: 0;
+}
+
+#review h2 {
+  margin-top: 18px;
+  font-size: 9pt;
+  font-weight: 600;
+}
+
+#review .label,
+#review h2,
+#review .value,
+#wave .day,
+#wave-limit-text {
+  color: color-mix(in srgb, var(--fore), var(--back) 32%);
+}
+
+#review .label,
+#review .value {
+  font-size: 9pt;
+}
+
+#review .big {
+  padding: 4px 0;
+  font-size: 18pt;
+  font-weight: 600;
+  line-height: 30px;
+}
+
+.pair {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pair > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pair .value {
+  flex: none;
+}
+
+#due-row {
+  align-items: center;
+  margin-top: 10px;
+}
+
+#review :is(input, select, .pair button) {
+  height: 28px;
+  border: 1px solid var(--secondary-border);
+  border-radius: 4px;
+  background: var(--secondary);
+  color: var(--fore);
+  font: inherit;
+  font-size: 9.5pt;
+}
+
+#review input {
+  padding: 0 4px 0 8px;
+}
+
+#review select {
+  padding: 0 4px;
+}
+
+#review #due-clear {
+  border: 0;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+#verdict {
+  margin-top: 8px !important;
+  padding: 8px 10px;
+  border-left: 3px solid var(--mark);
+  background: var(--surface);
+  white-space: pre-line;
+}
+
+#verdict.ok {
+  --mark: light-dark(#1f7a3a, #6fcf8a);
+}
+
+#verdict.tight {
+  --mark: light-dark(#b27a00, #f0b93a);
+}
+
+#verdict.late {
+  --mark: light-dark(#a32d2d, #ff9c9c);
+}
+
+#review-head {
+  margin-top: 18px;
+}
+
+#forecast[hidden] ~ #review-head {
+  margin-top: 0;
+}
+
+#review-total {
+  font-size: 14pt;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.step-review {
+  margin-top: 10px;
+}
+
+.step-review .bar {
+  height: 6px;
+  margin: 2px 0;
+  border-radius: 0 3px 3px 0;
+}
+
+.step-review + .pair {
+  margin-top: 10px;
+}
+
+.strip {
+  margin-top: 8px;
+}
+
+.strip-cells {
+  display: grid;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.strip-cells span {
+  height: 16px;
+  border-radius: 2px;
+  background: var(--track);
+}
+
+#rushed-row {
+  margin-top: 18px;
+}
+
+#rushed-row .pair {
+  align-items: center;
+}
+
+#rushed-note {
+  margin-top: 4px !important;
+}
+
+#wave-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#wave-nav button:disabled {
+  visibility: hidden;
+}
+
+#wave-chart {
+  position: relative;
+  margin: 14px 0 16px;
+}
+
+#wave-bars {
+  display: flex;
+}
+
+#wave-bars button {
+  flex: 1;
+  min-width: 0;
+  padding: 0 1px;
+  border: 0;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  cursor: pointer;
+}
+
+#wave .plot {
+  display: flex;
+  align-items: flex-end;
+  height: 130px;
+  border-bottom: 1px solid var(--border);
+}
+
+#wave .bar {
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+}
+
+#wave-bars button:hover .plot {
+  background: var(--surface);
+}
+
+#wave-bars button[aria-pressed="true"] .plot {
+  background: var(--track);
+}
+
+#wave-bars button[aria-pressed="true"] .day {
+  color: var(--fore);
+  font-weight: 600;
+}
+
+#wave .day {
+  display: block;
+  font-size: 8.5pt;
+}
+
+#wave-limit {
+  position: absolute;
+  inset: calc(130px * (1 - var(--at))) 0 auto;
+  border-top: 1px dashed color-mix(in srgb, var(--fore), var(--back) 32%);
+  pointer-events: none;
+}
+
+#wave-limit-text {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  padding: 0 3px;
+  background: var(--back);
+  font-size: 8pt;
+  line-height: 14px;
+}
+
+#wave-detail .pair {
+  padding: 3px 0;
+}
+
+#wave-detail .strong {
+  font-weight: 600;
+}
+
+/* ページの表 */
+
+.pages-open :is(#new-task, #rows, #steps-foot) {
+  display: none;
+}
+
+#page-table {
+  display: grid;
+  gap: 3px;
+  padding: 0 10px 8px 0;
+  font-size: 9.5pt;
+}
+
+#page-table .head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  overflow: hidden;
+  padding: 7px 0 5px;
+  background: var(--back);
+  font-size: 9pt;
+  line-height: 16px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#page-table .number {
+  padding-right: 6px;
+  line-height: 28px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell {
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--track);
+  color: var(--fore);
+  font: inherit;
+  cursor: pointer;
+}
+
+.cell:hover {
+  background: color-mix(in srgb, var(--cell), var(--track) 70%);
+}
+
+.cell.doing {
+  background: color-mix(in srgb, var(--cell), var(--back) 62%);
+}
+
+.cell.done {
+  background: var(--cell);
+  color: var(--cell-fore);
+}
+
+.cell.selected,
+.cell:focus-visible {
+  outline: 2px solid var(--fore);
+  outline-offset: -1px;
+}
+
+#page-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 10px 0 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 9.5pt;
+}
+
+#page-bar-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+
+#page-bar button {
+  flex: none;
+  height: 28px;
+  border: 1px solid var(--secondary-border);
+  background: var(--secondary);
+}
+
+#page-bar button:hover {
+  background: var(--secondary-hover);
+}
+
+#page-bar #page-start {
+  border-color: var(--accent);
+}
+
+#steps-head,
+#wave-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 14px 0 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+#steps-title,
+#steps-head input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  font-size: 11pt;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+#steps-title {
+  display: -webkit-box;
+  overflow: hidden;
+  padding: 0;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+#steps-head input {
+  box-shadow: inset 0 -1px var(--accent);
+}
+
+#steps-total {
+  flex: none;
+  font-size: 9pt;
+  font-variant-numeric: tabular-nums;
+}
+
+#other-time {
+  margin: 0;
+  padding: 10px 20px 0;
+  font-size: 9pt;
+}
+
+#steps-foot h2 {
+  margin: 0;
+  padding: 16px 20px 6px;
+  font-size: 9pt;
+  font-weight: 600;
+}
+
+#steps-total,
+#other-time,
+#steps-foot h2,
+.template .preview {
+  color: color-mix(in srgb, var(--fore), var(--back) 32%);
+}
+
+.template {
+  display: flex;
+  align-items: center;
+  padding-right: 10px;
+}
+
+.template:hover {
+  background: var(--surface);
+}
+
+.template > button:first-child {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 4px 9px 20px;
+  border: 0;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  font-size: 11pt;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.template > button:focus-visible {
+  outline-offset: -3px;
+}
+
+.template .name,
+.template .preview {
+  display: block;
+}
+
+.template .preview {
+  font-size: 9pt;
+  line-height: 17px;
+}
+
+.template .remove {
+  opacity: 0;
+  transition: opacity 0.18s;
+}
+
+.template:hover .remove,
+.template .remove:focus-visible {
+  opacity: 1;
+}
+
+#template-name {
+  width: calc(100% - 40px);
+  height: 34px;
+  margin: 5px 20px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--accent);
+  outline: none;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  font-size: 10pt;
+}
+
 .row input {
   flex: 1;
   min-width: 0;
@@ -327,6 +927,10 @@ body > * {
 }
 
 @media (hover: none) {
+  .template .remove {
+    opacity: 0.6;
+  }
+
   .row .icon {
     opacity: 0.6;
     transform: none;

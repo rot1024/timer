@@ -13,6 +13,7 @@ export default defineConfig({
       input: {
         index: page("index"),
         overlay: page("overlay"),
+        menu: page("menu"),
       },
     },
   },

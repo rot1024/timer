@@ -79,3 +79,14 @@ pub fn idle() -> Option<std::time::Duration> {
         unsafe { CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION_STATE, ANY_INPUT_EVENT) };
     std::time::Duration::try_from_secs_f64(seconds).ok()
 }
+
+pub fn pointer_down() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+
+    // SAFETY: 引数は値だけで、どのスレッドからでも呼べる。0 は左、1 は右のボタン
+    (0..2).any(|button| unsafe { CGEventSourceButtonState(COMBINED_SESSION_STATE, button) })
+}

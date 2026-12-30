@@ -1,10 +1,13 @@
 //! タイマーと TODO の記録をつなぐ。タイマーが動いている間だけ、選んでいる TODO に時間がたまる。
 //!
+//! 休憩の長さ（`rest_length`）が決まっていれば、TODO を選んでいるときはポモドーロになる。
+//! 時間が来ても、休憩を始めるまでは作業が続いているものとして記録する。
+//!
 //! 記録に失敗しても、タイマーは止めない。
 
 use std::time::{Duration, SystemTime};
 
-use crate::countdown::{Session, Tick, TimerState};
+use crate::countdown::{Countdown, Session, Tick, TimerState};
 use crate::tracker::{EndedBy, Tracker, SLEEP_GAP};
 
 /// 戻ってから、離席を作業に含めるか聞いておく時間
@@ -15,6 +18,8 @@ struct Away {
     task: i64,
     entry: i64,
     from: SystemTime,
+    /// 時間が来たあとだった
+    overtime: bool,
     /// 離席だと気づいた時刻。これよりあとに操作があれば、戻ってきたとみなす
     noticed: SystemTime,
 }
@@ -34,6 +39,16 @@ pub struct Work {
     failed: bool,
     /// 無操作がこれだけ続いたら、離席とみなす。None なら止めない
     pub idle_limit: Option<Duration>,
+    /// 休憩の長さ。None なら、時間が来たら終わる
+    pub rest_length: Option<Duration>,
+    /// 休憩中。休憩の時間が終わっても、作業に戻るまでは残る
+    rest: Option<Countdown>,
+    /// 時間が来たが、まだ休憩していない
+    overtime: bool,
+    /// 休まずに作業した時間
+    streak: Duration,
+    /// 作業していない状態になった時刻
+    idle_since: Option<SystemTime>,
     last_tick: Option<SystemTime>,
     away: Option<Away>,
     returned: Option<Returned>,
@@ -47,6 +62,11 @@ impl Work {
             failed: tracker.is_none(),
             tracker,
             idle_limit: None,
+            rest_length: None,
+            rest: None,
+            overtime: false,
+            streak: Duration::ZERO,
+            idle_since: None,
             last_tick: None,
             away: None,
             returned: None,
@@ -76,13 +96,38 @@ impl Work {
         }
     }
 
-    fn running(&self) -> bool {
-        self.session.countdown.state() == TimerState::Running
+    /// 作業の時間がたまっているか
+    pub fn working(&self) -> bool {
+        self.session.countdown.state() == TimerState::Running || self.overtime
+    }
+
+    /// 時間が来て、休憩するか続けるかを待っている（待っている間に離席したときも含む）
+    pub fn waiting_for_break(&self) -> bool {
+        self.overtime || self.away.as_ref().is_some_and(|away| away.overtime)
+    }
+
+    /// 休憩中なら、その残り時間
+    pub fn rest(&self) -> Option<&Countdown> {
+        self.rest.as_ref()
+    }
+
+    /// 休まずに作業した時間
+    pub fn streak(&self) -> Duration {
+        self.streak
+    }
+
+    /// 休んだとみなす長さか。少し早めに戻っても、休んだことにする
+    fn rested(&self, elapsed: Duration) -> bool {
+        self.rest_length.is_some_and(|rest| elapsed >= rest * 4 / 5)
     }
 
     /// `ended_by` は、タイマーが止まっているときに、記録中の区間に残す理由
     fn sync(&mut self, ended_by: EndedBy, now: SystemTime) {
-        let stop = (!self.running()).then_some(ended_by);
+        let resting = self
+            .rest
+            .as_ref()
+            .is_some_and(|rest| rest.state() == TimerState::Running);
+        let stop = (!self.working() && !resting).then_some(ended_by);
         if let Some(tracker) = &mut self.tracker {
             if tracker.sync(stop, now).is_err() {
                 self.failed = true;
@@ -94,8 +139,49 @@ impl Work {
         self.tracker.as_ref().and_then(Tracker::current)
     }
 
-    /// 開始 / 一時停止 / 再開
+    /// 休憩を始める
+    pub fn take_break(&mut self, now: SystemTime) {
+        // 待っている間に、休憩しない設定に変わった
+        let Some(length) = self.rest_length else {
+            self.reset(now);
+            return;
+        };
+        self.away = None;
+        self.overtime = false;
+        self.session.reset();
+        let mut rest = Countdown::new(length);
+        rest.start(now);
+        self.rest = Some(rest);
+        self.edit(|tracker| tracker.set_resting(true, EndedBy::Break, now));
+        self.sync(EndedBy::Break, now);
+    }
+
+    fn end_rest(&mut self, ended_by: EndedBy, now: SystemTime) {
+        if self.rest.take().is_some() {
+            self.edit(|tracker| tracker.set_resting(false, ended_by, now));
+        }
+    }
+
+    /// 時間が来たあと、もう少しだけ続ける
+    pub fn extend(&mut self, duration: Duration, now: SystemTime) {
+        if self.waiting_for_break() {
+            // 離席のことは、次の `watch` で「除きました」と知らせるので残す
+            if let Some(away) = &mut self.away {
+                away.overtime = false;
+            }
+            self.overtime = false;
+            self.session.extend(duration, now);
+            self.sync(EndedBy::Paused, now);
+        }
+    }
+
+    /// 開始 / 一時停止 / 再開。時間が来たあとなら休憩を始め、休憩中なら作業に戻る
     pub fn toggle(&mut self, now: SystemTime) {
+        if self.overtime {
+            self.take_break(now);
+            return;
+        }
+        self.end_rest(EndedBy::Resumed, now);
         let fresh = self.session.countdown.can_edit();
         // 新しく計り始めたら、前に名前を付けなかった時間とは混ぜない
         if fresh {
@@ -105,6 +191,9 @@ impl Work {
                 }
                 tracker.begin_run()
             });
+        }
+        if !self.working() {
+            self.edit(Tracker::pick_step);
         }
         self.session.toggle(now);
         self.sync(EndedBy::Paused, now);
@@ -117,20 +206,90 @@ impl Work {
             self.toggle(now);
             return;
         }
+        self.end_rest(EndedBy::Resumed, now);
         self.edit(|tracker| tracker.set_current(Some(id), EndedBy::Switched, now));
-        if !self.running() {
+        if !self.working() {
             self.session.toggle(now);
         }
         self.sync(EndedBy::Paused, now);
     }
 
+    /// 工程を選んで始める。選んでいる工程なら、開始 / 一時停止 / 再開
+    pub fn start_step(&mut self, id: i64, now: SystemTime) {
+        if self.tracker.as_ref().and_then(Tracker::current_step) == Some(id) {
+            self.toggle(now);
+            return;
+        }
+        self.end_rest(EndedBy::Resumed, now);
+        self.edit(|tracker| tracker.set_step(id, EndedBy::Switched, now));
+        if !self.working() {
+            self.toggle(now);
+        }
+        self.sync(EndedBy::Paused, now);
+    }
+
+    /// 工程のページ（None なら全体）を選んで始める。選んでいるページなら、開始 / 一時停止 / 再開
+    pub fn start_page(&mut self, step: i64, page: Option<i64>, now: SystemTime) {
+        let current = self
+            .tracker
+            .as_ref()
+            .map(|t| (t.current_step(), t.current_page()));
+        if current == Some((Some(step), page)) {
+            self.toggle(now);
+            return;
+        }
+        self.end_rest(EndedBy::Resumed, now);
+        self.edit(|tracker| tracker.set_page(step, page, EndedBy::Switched, now));
+        if !self.working() {
+            self.toggle(now);
+        }
+        self.sync(EndedBy::Paused, now);
+    }
+
+    /// 選んでいるページを終えても、タイマーは止めない。次のページを選ぶまでは、工程の時間になる
+    pub fn set_page_done(&mut self, step: i64, page: i64, done: bool, now: SystemTime) {
+        self.edit(|tracker| tracker.set_page_done(step, page, done, now));
+        self.sync(EndedBy::Paused, now);
+    }
+
+    /// 選んでいる工程を終えたら、一時停止して、次の工程を選んでおく
+    pub fn set_step_done(&mut self, id: i64, done: bool, now: SystemTime) {
+        if done {
+            self.stop_step(id, EndedBy::Done, now);
+        }
+        self.edit(|tracker| tracker.set_step_done(id, done, now));
+        self.sync(EndedBy::Done, now);
+    }
+
+    pub fn delete_step(&mut self, id: i64, now: SystemTime) {
+        self.stop_step(id, EndedBy::Deleted, now);
+        self.edit(|tracker| tracker.set_step_deleted(id, true, now));
+        self.sync(EndedBy::Deleted, now);
+    }
+
+    fn stop_step(&mut self, id: i64, ended_by: EndedBy, now: SystemTime) {
+        if self.tracker.as_ref().and_then(Tracker::current_step) != Some(id) {
+            return;
+        }
+        // 休憩中なら、休憩はそのまま続ける
+        if self.rest.is_none() {
+            self.away = None;
+            self.overtime = false;
+            self.session.countdown.pause(now);
+            self.edit(|tracker| tracker.sync(Some(ended_by), now));
+        }
+    }
+
     pub fn reset(&mut self, now: SystemTime) {
+        self.end_rest(EndedBy::Reset, now);
+        self.overtime = false;
         self.session.reset();
         self.sync(EndedBy::Reset, now);
     }
 
     /// 選んでいる TODO を外す。タイマーはそのまま続けて、ここからは名前のない時間にする
     pub fn release(&mut self, keep_time: bool, now: SystemTime) {
+        self.overtime = false;
         self.edit(|tracker| tracker.release(keep_time, now));
         self.sync(EndedBy::Paused, now);
     }
@@ -140,11 +299,13 @@ impl Work {
             self.leave(id, EndedBy::Done, now);
         }
         self.edit(|tracker| tracker.set_done(id, done, now));
+        self.sync(EndedBy::Done, now);
     }
 
     pub fn delete(&mut self, id: i64, now: SystemTime) {
         self.leave(id, EndedBy::Deleted, now);
         self.edit(|tracker| tracker.set_deleted(id, true, now));
+        self.sync(EndedBy::Deleted, now);
     }
 
     /// 選んでいる TODO だったら、タイマーを一時停止して選択を外す。次を始めると、残り時間の続きから動く
@@ -153,13 +314,25 @@ impl Work {
             return;
         }
         self.session.countdown.pause(now);
+        self.overtime = false;
         self.edit(|tracker| tracker.set_current(None, ended_by, now));
     }
 
     /// `idle` は、最後にキーボードやマウス、ペンを操作してからの時間
     pub fn tick(&mut self, now: SystemTime, idle: Duration) -> Tick {
         self.watch(now, idle);
+        if let Some(rest) = &mut self.rest {
+            let finished = rest.check_finished(now);
+            self.sync(EndedBy::Finished, now);
+            return Tick {
+                warning: None,
+                finished,
+            };
+        }
         let tick = self.session.tick(now);
+        if tick.finished && self.rest_length.is_some() && self.current().is_some() {
+            self.overtime = true;
+        }
         self.sync(EndedBy::Finished, now);
         tick
     }
@@ -168,17 +341,33 @@ impl Work {
     fn watch(&mut self, now: SystemTime, idle: Duration) {
         let last_tick = self.last_tick.replace(now);
         let current = self.current();
+        self.count_streak(last_tick, now);
 
         if let Some(away) = self.away.take() {
             if current != Some(away.task) {
                 return;
             }
             let back = idle < now.duration_since(away.noticed).unwrap_or_default();
+            let waiting = if away.overtime {
+                TimerState::Finished
+            } else {
+                TimerState::Paused
+            };
             match self.session.countdown.state() {
-                TimerState::Paused if back => self.toggle(now),
-                TimerState::Paused => {
+                state if state == waiting && !back => {
                     self.away = Some(away);
                     return;
+                }
+                state if state == waiting => {
+                    // 休憩と同じくらい離れていたら、休んだことにして、作業時間を計り直す
+                    if self.rested(now.duration_since(away.from).unwrap_or_default()) {
+                        self.session.reset();
+                        self.toggle(now);
+                    } else if away.overtime {
+                        self.overtime = true;
+                    } else {
+                        self.toggle(now);
+                    }
                 }
                 // 操作に気づくより先に、再開のボタンが押された
                 TimerState::Running => {}
@@ -202,7 +391,7 @@ impl Work {
         }
 
         // 作業を選んでいないときは、ただのタイマーなので止めない
-        let (Some(limit), Some(task), true) = (self.idle_limit, current, self.running()) else {
+        let (Some(limit), Some(task), true) = (self.idle_limit, current, self.working()) else {
             return;
         };
         let slept = last_tick.filter(|&last| {
@@ -221,7 +410,12 @@ impl Work {
         };
         let from = from.max(started);
 
+        let overtime = std::mem::take(&mut self.overtime);
         self.session.countdown.pause(from);
+        self.streak = self
+            .streak
+            .saturating_sub(now.duration_since(from).unwrap_or_default());
+        self.idle_since = Some(from);
         self.returned = None;
         let mut entry = None;
         self.edit(|tracker| {
@@ -232,8 +426,23 @@ impl Work {
             task,
             entry,
             from,
+            overtime,
             noticed: now,
         });
+    }
+
+    fn count_streak(&mut self, last_tick: Option<SystemTime>, now: SystemTime) {
+        if !self.working() {
+            self.idle_since.get_or_insert(now);
+            return;
+        }
+        if let Some(since) = self.idle_since.take() {
+            if self.rested(now.duration_since(since).unwrap_or_default()) {
+                self.streak = Duration::ZERO;
+            }
+        } else if let Some(elapsed) = last_tick.and_then(|last| now.duration_since(last).ok()) {
+            self.streak += elapsed;
+        }
     }
 
     /// 記録から除いた離席の長さ。戻ってからしばらくの間だけ
@@ -640,6 +849,442 @@ mod tests {
         );
     }
 
+    const fn mins(m: u64) -> u64 {
+        m * 60
+    }
+
+    /// 作業 10 分、休憩 5 分
+    fn pomodoro(titles: &[&str]) -> Work {
+        let mut w = watched(titles);
+        w.rest_length = Some(Duration::from_secs(mins(5)));
+        w
+    }
+
+    #[test]
+    fn keeps_recording_until_the_break_starts() {
+        let mut w = pomodoro(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 630);
+        assert!(w.overtime);
+        assert_eq!(w.streak().as_secs(), 629);
+        w.take_break(at(630));
+        assert_eq!(seconds(&w, "a"), 630);
+        assert_eq!(
+            w.rest().unwrap().remaining(at(690)),
+            Duration::from_secs(240)
+        );
+        // 休憩の時間は作業に入らず、休憩として残る。終わったあとは、どちらにも入らない
+        let ticks: Vec<_> = (631..=1000)
+            .filter(|&s| w.tick(at(s), Duration::ZERO).finished)
+            .collect();
+        assert_eq!(ticks, [930]);
+        assert!(w.rest().is_some());
+        w.toggle(at(1000));
+        assert!(w.rest().is_none());
+        assert_eq!(
+            w.session.countdown.remaining(at(1000)),
+            Duration::from_secs(600)
+        );
+        run(&mut w, 1000, 1010);
+        w.toggle(at(1010));
+        assert_eq!(seconds(&w, "a"), 640);
+        assert_eq!(w.tracker().unwrap().rests(), [300]);
+        assert_eq!(w.tracker().unwrap().worked_since(0).unwrap(), 640);
+        assert!(w.streak().as_secs() <= 10);
+    }
+
+    #[test]
+    fn extending_keeps_the_streak_and_the_usual_length() {
+        let mut w = pomodoro(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 605);
+        w.extend(Duration::from_secs(mins(5)), at(605));
+        assert!(!w.overtime);
+        run(&mut w, 605, 910);
+        assert!(w.overtime);
+        assert!(w.streak().as_secs() > 900);
+        w.toggle(at(910)); // 時間が来たあとのボタンは、休憩を始める
+        assert!(w.rest().is_some());
+        assert_eq!(
+            w.session.countdown.reset_duration(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(seconds(&w, "a"), 910);
+    }
+
+    #[test]
+    fn a_short_break_does_not_clear_the_streak() {
+        let mut w = pomodoro(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 601);
+        w.take_break(at(601));
+        run(&mut w, 601, 620);
+        w.toggle(at(620));
+        run(&mut w, 620, 630);
+        assert!(w.streak().as_secs() > 600);
+        assert_eq!(w.tracker().unwrap().rests(), [19]);
+    }
+
+    #[test]
+    fn a_plain_timer_has_no_break() {
+        let mut w = pomodoro(&[]);
+        w.toggle(at(0));
+        run(&mut w, 0, 700);
+        assert!(!w.overtime);
+        assert_eq!(w.session.countdown.state(), TimerState::Finished);
+    }
+
+    #[test]
+    fn a_long_absence_counts_as_a_break() {
+        let mut w = pomodoro(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 200);
+        idle(&mut w, 200, 900);
+        run(&mut w, 900, 901);
+        assert_eq!(
+            w.session.countdown.remaining(at(901)),
+            Duration::from_secs(600)
+        );
+        assert_eq!(seconds(&w, "a"), 200);
+        run(&mut w, 901, 905);
+        assert!(w.streak().as_secs() < 10);
+    }
+
+    #[test]
+    fn leaving_after_time_is_up() {
+        // 短い離席なら、時間が来たあとの続き
+        let mut w = pomodoro(&["a"]);
+        let a = ids(&w)[0];
+        w.start_task(a, at(0));
+        run(&mut w, 0, 610);
+        idle(&mut w, 610, 740);
+        assert!(!w.overtime);
+        assert_eq!(seconds(&w, "a"), 610);
+        run(&mut w, 740, 741);
+        assert!(w.overtime);
+
+        // 長い離席なら、計り直す
+        idle(&mut w, 741, 1500);
+        run(&mut w, 1500, 1501);
+        assert_eq!(w.session.countdown.state(), TimerState::Running);
+        assert_eq!(
+            w.session.countdown.remaining(at(1501)),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn extending_right_after_coming_back() {
+        // 戻ったことに気づく前に「あと 5 分だけ」を押した
+        let mut w = pomodoro(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 610);
+        idle(&mut w, 610, 740);
+        assert!(w.waiting_for_break() && !w.working());
+        w.extend(Duration::from_secs(mins(5)), at(740));
+        assert!(w.working() && !w.waiting_for_break());
+        run(&mut w, 740, 750);
+        assert_eq!(w.excluded(), Some(Duration::from_secs(131)));
+        w.toggle(at(750));
+        assert_eq!(seconds(&w, "a"), 620);
+    }
+
+    #[test]
+    fn finishing_the_task_after_time_is_up_stops_recording() {
+        let mut w = pomodoro(&["a", "b"]);
+        let ids = ids(&w);
+        w.start_task(ids[0], at(0));
+        run(&mut w, 0, 610);
+        w.set_done(ids[0], true, at(610));
+        run(&mut w, 610, 700);
+        assert!(!w.working());
+        assert_eq!(seconds(&w, "a"), 610);
+        w.start_task(ids[1], at(700));
+        assert_eq!(
+            w.session.countdown.remaining(at(700)),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn editing_tasks_during_a_break_does_not_end_it() {
+        let mut w = pomodoro(&["a", "b"]);
+        let ids = ids(&w);
+        w.start_task(ids[0], at(0));
+        run(&mut w, 0, 601);
+        w.take_break(at(601));
+        run(&mut w, 601, 650);
+        w.set_done(ids[0], true, at(650));
+        run(&mut w, 650, 700);
+        assert!(w.rest().is_some());
+        w.start_task(ids[1], at(700));
+        run(&mut w, 700, 710);
+        w.reset(at(710));
+        assert_eq!((seconds(&w, "a"), seconds(&w, "b")), (601, 10));
+        assert_eq!(w.tracker().unwrap().rests().iter().sum::<i64>(), 99);
+        assert!(!board(&w).unnamed);
+    }
+
+    /// "a" に工程 x、y、z を付ける
+    fn stepped() -> (Work, i64, Vec<i64>) {
+        let mut w = pomodoro(&["a", "b"]);
+        let a = ids(&w)[0];
+        for title in ["x", "y", "z"] {
+            w.edit(|t| t.add_step(a, title));
+        }
+        let steps = steps(&w, a).iter().map(|s| s.0).collect();
+        (w, a, steps)
+    }
+
+    /// 工程の id、終わったか、秒数
+    fn steps(w: &Work, task: i64) -> Vec<(i64, bool, i64)> {
+        let steps = w.tracker().unwrap().steps(task).unwrap().unwrap().steps;
+        steps
+            .iter()
+            .map(|s| (s.id, s.done_at.is_some(), s.seconds))
+            .collect()
+    }
+
+    fn step(w: &Work) -> Option<String> {
+        board(w).current_step.map(|s| s.title)
+    }
+
+    #[test]
+    fn steps_split_the_time_of_a_task() {
+        let (mut w, a, s) = stepped();
+        w.start_task(a, at(0)); // 最初の工程から
+        run(&mut w, 0, 10);
+        w.start_step(s[2], at(10)); // 順番どおりでなくてもよい
+        run(&mut w, 10, 40);
+        w.start_task(ids(&w)[1], at(40));
+        run(&mut w, 40, 50);
+        w.start_task(a, at(50)); // 最後にやっていた工程の続き
+        run(&mut w, 50, 55);
+        assert_eq!(step(&w).unwrap(), "z");
+        w.start_step(s[2], at(55)); // 一時停止
+        run(&mut w, 55, 90);
+        assert_eq!(
+            steps(&w, a).iter().map(|s| s.2).collect::<Vec<_>>(),
+            [10, 0, 35]
+        );
+        assert_eq!((seconds(&w, "a"), seconds(&w, "b")), (45, 10));
+        assert!(!w.failed());
+    }
+
+    #[test]
+    fn finishing_a_step_moves_on_to_the_next() {
+        let (mut w, a, s) = stepped();
+        w.start_step(s[1], at(0));
+        run(&mut w, 0, 10);
+        w.set_step_done(s[1], true, at(10));
+        assert_eq!(w.session.countdown.state(), TimerState::Paused);
+        assert_eq!(step(&w).unwrap(), "z"); // 前に残っていても、まず後ろへ
+        run(&mut w, 10, 20);
+        w.toggle(at(20));
+        run(&mut w, 20, 25);
+        w.set_step_done(s[2], true, at(25));
+        assert_eq!(step(&w).unwrap(), "x");
+        w.set_step_done(s[0], true, at(25));
+        assert_eq!(step(&w), None);
+        assert!(board(&w).current.unwrap().stepped);
+        w.toggle(at(30)); // 全部終わったあとは、工程を決めない時間になる
+        run(&mut w, 30, 37);
+        w.toggle(at(37));
+        assert_eq!(
+            steps(&w, a).iter().map(|s| s.2).collect::<Vec<_>>(),
+            [0, 10, 5]
+        );
+        assert_eq!(seconds(&w, "a"), 22);
+
+        // 終わった工程をまた始めると、終わっていないことになる
+        w.start_step(s[1], at(40));
+        assert_eq!(step(&w).unwrap(), "y");
+        assert!(!steps(&w, a)[1].1);
+    }
+
+    #[test]
+    fn adding_steps_later_keeps_the_time_before() {
+        let mut w = pomodoro(&["a"]);
+        let a = ids(&w)[0];
+        w.start_task(a, at(0));
+        run(&mut w, 0, 10);
+        w.edit(|t| t.add_step(a, "x"));
+        run(&mut w, 10, 20); // 動いている間は、そのまま
+        assert_eq!(step(&w), None);
+        w.toggle(at(20));
+        w.toggle(at(30)); // 次に始めるときから、工程に入る
+        run(&mut w, 30, 35);
+        w.toggle(at(35));
+        assert_eq!(steps(&w, a)[0].2, 5);
+        assert_eq!(seconds(&w, "a"), 25);
+    }
+
+    #[test]
+    fn deleting_a_step_keeps_its_time_in_the_task() {
+        let (mut w, a, s) = stepped();
+        w.start_step(s[0], at(0));
+        run(&mut w, 0, 10);
+        w.delete_step(s[0], at(10));
+        assert!(!w.working());
+        assert_eq!(step(&w).unwrap(), "y");
+        assert_eq!(steps(&w, a).len(), 2);
+        assert_eq!(seconds(&w, "a"), 10);
+        w.edit(|t| t.set_step_deleted(s[0], false, at(11)));
+        assert_eq!(steps(&w, a)[0], (s[0], false, 10));
+    }
+
+    #[test]
+    fn finishing_a_step_during_a_break_keeps_the_break() {
+        let (mut w, _, s) = stepped();
+        w.start_step(s[0], at(0));
+        run(&mut w, 0, 601);
+        w.take_break(at(601));
+        run(&mut w, 601, 650);
+        w.set_step_done(s[0], true, at(650));
+        run(&mut w, 650, 700);
+        assert!(w.rest().is_some());
+        w.toggle(at(700));
+        run(&mut w, 700, 710);
+        assert_eq!(step(&w).unwrap(), "y");
+        assert_eq!(w.tracker().unwrap().rests(), [99]);
+    }
+
+    #[test]
+    fn taking_the_time_back_also_clears_the_step() {
+        let (mut w, a, s) = stepped();
+        w.start_step(s[0], at(0));
+        run(&mut w, 0, 10);
+        w.release(false, at(10));
+        assert_eq!(steps(&w, a)[0].2, 0);
+        w.edit(|t| t.name_unnamed("b", at(10)));
+        assert_eq!((seconds(&w, "a"), seconds(&w, "b")), (0, 10));
+        assert_eq!(step(&w), None);
+    }
+
+    /// (工程, ページ, 秒数, 終わったか)
+    fn cells(w: &Work, task: i64) -> Vec<(i64, i64, i64, bool)> {
+        let steps = w.tracker().unwrap().steps(task).unwrap().unwrap();
+        let cells = steps.cells.iter();
+        cells.map(|c| (c.step, c.page, c.seconds, c.done)).collect()
+    }
+
+    fn page(w: &Work) -> Option<i64> {
+        board(w).current_page
+    }
+
+    #[test]
+    fn pages_can_be_worked_on_in_any_order() {
+        let (mut w, a, s) = stepped();
+        w.edit(|t| t.set_pages(a, Some(8), at(0)));
+        w.start_step(s[1], at(0)); // ページを決めなくても始められる
+        run(&mut w, 0, 5);
+        w.start_page(s[1], Some(5), at(5));
+        run(&mut w, 5, 25);
+        w.start_page(s[1], Some(2), at(25));
+        run(&mut w, 25, 35);
+        w.set_page_done(s[1], 2, true, at(35));
+        assert!(w.working()); // 止まらずに、工程の時間になる
+        assert_eq!(page(&w), None);
+        run(&mut w, 35, 38);
+        w.start_page(s[0], Some(5), at(38));
+        run(&mut w, 38, 40);
+        w.start_page(s[0], Some(5), at(40)); // 一時停止
+        assert!(!w.working());
+        assert_eq!(
+            cells(&w, a),
+            [
+                (s[0], 5, 2, false),
+                (s[1], 0, 8, false),
+                (s[1], 2, 10, true),
+                (s[1], 5, 20, false)
+            ]
+        );
+        assert_eq!(
+            steps(&w, a).iter().map(|s| s.2).collect::<Vec<_>>(),
+            [2, 38, 0]
+        );
+        assert_eq!(seconds(&w, "a"), 40);
+
+        // 工程を始め直すと、途中のページの続きから。終わったページには戻らない
+        w.start_step(s[0], at(50));
+        assert_eq!(page(&w), Some(5));
+        w.start_step(s[1], at(50));
+        assert_eq!(page(&w), None);
+        // 途中のページがあっても、全体に切り替えられる
+        w.start_page(s[1], Some(5), at(50));
+        w.start_page(s[1], None, at(50));
+        assert!(w.working());
+        assert_eq!(page(&w), None);
+        w.start_page(s[1], None, at(50)); // 一時停止
+        assert!(!w.working());
+        w.start_step(s[1], at(50));
+        assert_eq!(page(&w), None);
+        assert!(!w.failed());
+    }
+
+    #[test]
+    fn reopening_a_page_of_a_finished_step_keeps_the_others_done() {
+        let (mut w, a, s) = stepped();
+        w.edit(|t| t.set_pages(a, Some(3), at(0)));
+        w.set_step_done(s[0], true, at(0));
+        w.start_page(s[0], Some(2), at(10));
+        assert!(!steps(&w, a)[0].1);
+        run(&mut w, 10, 14);
+        w.toggle(at(14));
+        assert_eq!(
+            cells(&w, a),
+            [(s[0], 1, 0, true), (s[0], 2, 4, false), (s[0], 3, 0, true)]
+        );
+    }
+
+    #[test]
+    fn removing_pages_keeps_the_time() {
+        let (mut w, a, s) = stepped();
+        w.edit(|t| t.set_pages(a, Some(8), at(0)));
+        w.start_page(s[0], Some(8), at(0));
+        run(&mut w, 0, 10);
+        w.edit(|t| t.set_pages(a, Some(4), at(10)));
+        assert_eq!(page(&w), None);
+        run(&mut w, 10, 12);
+        assert!(w.working());
+        w.start_page(s[0], Some(4), at(12));
+        w.edit(|t| t.toggle_per_page(s[0], at(12)));
+        assert_eq!(page(&w), None);
+        w.toggle(at(12));
+        assert_eq!(steps(&w, a)[0].2, 12);
+        assert!(cells(&w, a).contains(&(s[0], 8, 10, false)));
+        let tracker = w.tracker().unwrap();
+        assert_eq!(tracker.per_page(s[0]).unwrap(), Some(false));
+        w.edit(|t| t.set_pages(a, Some(0), at(12)));
+        assert_eq!(w.tracker().unwrap().per_page(s[0]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_break_does_not_belong_to_a_page() {
+        let (mut w, a, s) = stepped();
+        w.edit(|t| t.set_pages(a, Some(8), at(0)));
+        w.start_page(s[0], Some(3), at(0));
+        run(&mut w, 0, 601);
+        w.take_break(at(601));
+        run(&mut w, 601, 700);
+        w.toggle(at(700)); // 同じページの続きに戻る
+        assert_eq!(page(&w), Some(3));
+        run(&mut w, 700, 705);
+        w.toggle(at(705));
+        assert_eq!(cells(&w, a), [(s[0], 3, 606, false)]);
+    }
+
+    #[test]
+    fn worked_since_cuts_at_the_boundary() {
+        let mut w = work(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 100);
+        w.toggle(at(100));
+        let tracker = w.tracker().unwrap();
+        assert_eq!(tracker.worked_since(millis(40)).unwrap(), 60);
+        assert_eq!(tracker.worked_since(millis(100)).unwrap(), 0);
+    }
+
     #[test]
     fn a_crash_leaves_no_reason() {
         let mut w = work(&["a"]);
@@ -724,5 +1369,55 @@ mod tests {
             w.session.countdown.remaining(at(10)),
             Duration::from_secs(590)
         );
+    }
+
+    #[test]
+    fn exports_every_record_in_order() {
+        let (mut w, a, steps) = stepped();
+        w.edit(|t| t.set_pages(a, Some(5), at(0)));
+        w.start_page(steps[0], Some(3), at(0));
+        run(&mut w, 0, 601);
+        w.take_break(at(601));
+        run(&mut w, 601, 650);
+        w.start_task(a, at(650));
+        // 書き込む間隔より短くても、記録中の分まで入る
+        run(&mut w, 650, 660);
+        w.edit(|t| t.set_deleted(a, true, at(660)));
+
+        let records = w.tracker().unwrap().utc_records();
+        let rows: Vec<_> = records
+            .iter()
+            .map(|r| {
+                let names = (r.task.as_deref(), r.step.as_deref(), r.page);
+                (r.millis / 1000, r.rest, names, r.ended_by.as_deref())
+            })
+            .collect();
+        let work = (Some("a"), Some("x"), Some(3));
+        assert_eq!(
+            rows[..2],
+            [
+                (601, false, work, Some("break")),
+                (49, true, (None, None, None), Some("resumed")),
+            ]
+        );
+        assert_eq!((rows[2].0, rows[2].2), (10, work));
+        // at(0) は 1970-01-12 13:46:40
+        assert_eq!(records[0].date, "1970-01-12");
+        assert_eq!(records[0].started, "1970-01-12 13:46:40");
+        assert_eq!(records[0].ended, "1970-01-12 13:56:41");
+        assert_eq!(
+            w.tracker().unwrap().records(0).unwrap().len(),
+            records.len()
+        );
+    }
+
+    #[test]
+    fn exports_the_time_not_written_yet() {
+        let mut w = work(&["a"]);
+        w.start_task(ids(&w)[0], at(0));
+        run(&mut w, 0, 10);
+        let records = w.tracker().unwrap().utc_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].millis, &records[0].ended_by), (10_000, &None));
     }
 }

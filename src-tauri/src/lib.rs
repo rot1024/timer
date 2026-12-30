@@ -1,37 +1,65 @@
 //! アプリ本体。カウントダウンはこのプロセスのスレッドで回し、ページは表示するだけにする。
 //! 裏に回ったウィンドウでは、WebView の中のタイマーが遅れることがあるため。
 
+mod menu;
+mod music;
 mod overlay;
 mod platform;
 mod settings;
 mod sound;
 
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use menu::Entry;
 use serde::Serialize;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State,
     WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use timer_core::countdown::{ceil_secs, Session};
+use timer_core::export;
 use timer_core::placement;
-use timer_core::tracker::{Board, Task};
+use timer_core::tracker::review::{Review, Wave};
+use timer_core::tracker::{Board, Steps, Task};
 use timer_core::{Countdown, Settings, TimerState, Work};
 
 pub const MAIN: &str = "main";
 const MENU_TOP_MOST: &str = "top-most";
 const MENU_TIMER_AT_BOTTOM: &str = "timer-at-bottom";
+const MENU_CLOSE_ON_START: &str = "close-list-on-start";
+const MENU_POMODORO: &str = "pomodoro";
+const MENU_PAUSE_MUSIC: &str = "pause-music";
+/// 後ろに分が付く
+const MENU_REST: &str = "rest:";
+const REST_CHOICES: [u64; 4] = [3, 5, 10, 15];
+/// 後ろに時間が付く
+const MENU_LIMIT: &str = "limit:";
+/// 1 日の上限の時間。0 はなし
+const LIMIT_CHOICES: [u64; 6] = [0, 4, 6, 8, 10, 12];
 /// 後ろに分が付く
 const MENU_IDLE: &str = "idle:";
 /// 無操作で止めるまでの分。0 は止めない
 const IDLE_CHOICES: [u64; 6] = [0, 3, 5, 10, 15, 30];
+const MENU_WAVE: &str = "wave";
+const MENU_EXPORT_RECORDS: &str = "export-records";
+const MENU_EXPORT_SUMMARY: &str = "export-summary";
+/// 後ろに時刻が付く
+const MENU_DAY_START: &str = "day-start:";
+/// 1 日の始まりの時刻
+const DAY_START_CHOICES: [u32; 6] = [0, 3, 5, 8, 10, 12];
 const MENU_RELEASE_KEEP: &str = "release-keep";
 const MENU_RELEASE_TIME: &str = "release-time";
 /// 後ろに TODO の id が付く
 const MENU_DELETE_TASK: &str = "delete-task:";
+/// 後ろに TODO の id が付く
+const MENU_STEPS: &str = "steps:";
+/// 後ろに工程の id が付く
+const MENU_DELETE_STEP: &str = "delete-step:";
+/// 後ろに工程の id が付く
+const MENU_PER_PAGE: &str = "per-page:";
 
 /// WebView2 の起動オプション（Windows だけで効く）。全部のウィンドウで同じにする（違うと同じプロセスで動かせない）。
 ///
@@ -43,6 +71,14 @@ pub const BROWSER_ARGS: &str =
 /// 1 秒ちょうどだと遅れで表示の秒が飛ぶので、細かく回す
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
 
+/// 「あと 5 分だけ」の長さ
+const EXTENSION: Duration = Duration::from_secs(5 * 60);
+
+/// 線を引いている途中に全画面の表示が割り込まないように、ペンやマウスがこれだけ離れるのを待つ
+const POINTER_REST: Duration = Duration::from_millis(700);
+/// 描き続けていても、これだけ待ったら出す
+const POINTER_WAIT_LIMIT: Duration = Duration::from_secs(20);
+
 /// ウィンドウの中身の大きさ（論理ピクセル）。WinForms 版の ClientSize（600x284、物理ピクセルのままだった）の半分に、
 /// 作業名の行を足したもの（一覧の高さは `src/list.css` の `#list` と同じにする）。TODO の一覧を開くと、下か上に伸びる
 const MAIN_WIDTH: f64 = 300.0;
@@ -53,11 +89,13 @@ struct Inner {
     work: Work,
     settings: Settings,
     /// 最後にページへ送った表示。変わったときだけ送る
-    shown: Option<(TimerState, u64)>,
+    shown: Option<(Mode, TimerState, u64)>,
     /// 最後にページへ知らせた、記録に失敗しているかどうか
     shown_failed: bool,
     /// 一覧を開いたときの位置
     opened: Option<Opened>,
+    /// 出しているか、これから出す全画面の表示
+    alert: Option<overlay::Alert>,
 }
 
 struct Opened {
@@ -72,6 +110,7 @@ struct AppData(Mutex<Inner>);
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    mode: Mode,
     state: TimerState,
     /// 残りの秒数（切り上げ）
     remaining: u64,
@@ -79,14 +118,43 @@ struct Snapshot {
     can_edit: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Mode {
+    Work,
+    /// 時間が来て、休憩するか続けるかを待っている
+    Overtime,
+    Rest,
+}
+
 impl Inner {
+    /// 出している全画面の表示が、今の状態に合っているか
+    fn alert_is_current(&self, alert: overlay::Alert) -> bool {
+        let work = &self.work;
+        match alert {
+            overlay::Alert::Time => work.session.countdown.state() == TimerState::Finished,
+            overlay::Alert::Work => work.waiting_for_break(),
+            overlay::Alert::Rest => work
+                .rest()
+                .is_some_and(|rest| rest.state() == TimerState::Finished),
+        }
+    }
+
     fn snapshot(&self, now: SystemTime) -> Snapshot {
-        let countdown = &self.work.session.countdown;
+        let countdown = self.work.rest().unwrap_or(&self.work.session.countdown);
+        let mode = if self.work.rest().is_some() {
+            Mode::Rest
+        } else if self.work.waiting_for_break() {
+            Mode::Overtime
+        } else {
+            Mode::Work
+        };
         Snapshot {
+            mode,
             state: countdown.state(),
             remaining: ceil_secs(countdown.remaining(now)),
             progress: countdown.progress(now),
-            can_edit: countdown.can_edit(),
+            can_edit: mode == Mode::Work && countdown.can_edit(),
         }
     }
 }
@@ -95,18 +163,44 @@ impl Inner {
 /// ウィンドウの操作は、ロックを放してからする（メインスレッドを待つ操作がロックを待って止まらないように）
 fn update<T>(app: &AppHandle, f: impl FnOnce(&mut Work, SystemTime) -> T) -> (T, Snapshot) {
     let now = SystemTime::now();
-    let (value, snapshot, changed, board_changed) = with_inner(app, |inner| {
+    let (value, snapshot, changed, board_changed, music, close_alert) = with_inner(app, |inner| {
+        let was_resting = inner.work.rest().is_some();
         let value = f(&mut inner.work, now);
         let snapshot = inner.snapshot(now);
-        let key = (snapshot.state, snapshot.remaining);
+        let key = (snapshot.mode, snapshot.state, snapshot.remaining);
         let changed = inner.shown != Some(key);
         inner.shown = Some(key);
         let failed = inner.work.failed();
         let board_changed = inner.work.take_dirty() || inner.shown_failed != failed;
         inner.shown_failed = failed;
-        (value, snapshot, changed, board_changed)
+        let music = match (was_resting, inner.work.rest().is_some()) {
+            (false, true) => inner
+                .settings
+                .pause_music()
+                .then_some(music::Command::Pause),
+            (true, false) if inner.work.working() => Some(music::Command::Resume),
+            (true, false) => Some(music::Command::Forget),
+            _ => None,
+        };
+        let close_alert = inner
+            .alert
+            .is_some_and(|alert| !inner.alert_is_current(alert));
+        if close_alert {
+            inner.alert = None;
+        }
+        (value, snapshot, changed, board_changed, music, close_alert)
     });
 
+    if let Some(command) = music {
+        music::send(command);
+    }
+    if close_alert {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            overlay::close(&app2, overlay::Class::Alert);
+            sound::stop();
+        });
+    }
     if changed {
         let _ = app.emit_to(MAIN, "timer", snapshot.clone());
         if let Some(window) = app.get_webview_window(MAIN) {
@@ -123,6 +217,9 @@ fn update<T>(app: &AppHandle, f: impl FnOnce(&mut Work, SystemTime) -> T) -> (T,
 fn progress_bar(snapshot: &Snapshot) -> ProgressBarState {
     let percent = (snapshot.progress * 100.0).round() as u64;
     let (status, progress) = match snapshot.state {
+        TimerState::Running if snapshot.mode == Mode::Rest => {
+            (ProgressBarStatus::Paused, Some(percent))
+        }
         TimerState::Running => (ProgressBarStatus::Normal, Some(percent)),
         TimerState::Paused => (ProgressBarStatus::Paused, Some(percent)),
         TimerState::Finished => (ProgressBarStatus::Error, Some(100)),
@@ -162,8 +259,9 @@ fn reset(app: AppHandle) -> Snapshot {
 #[tauri::command]
 fn set_duration(app: AppHandle, seconds: u64) -> Snapshot {
     update(&app, |work, _| {
+        let busy = work.rest().is_some() || work.waiting_for_break();
         let countdown = &mut work.session.countdown;
-        if seconds > 0 && countdown.can_edit() {
+        if seconds > 0 && !busy && countdown.can_edit() {
             countdown.set_duration(Duration::from_secs(seconds));
         }
     })
@@ -181,13 +279,26 @@ struct BoardView {
     timer_at_bottom: bool,
     /// 離席として除いた時間（秒）。作業に含めるか聞いている間だけ
     excluded: Option<u64>,
+    /// 今日の作業時間（秒）
+    today: i64,
+    over_limit: bool,
+    /// これより前に完了したものは折りたたむ（昨日の始まり。UNIX 時間のミリ秒）
+    recent_since: i64,
+    /// 1 日の上限（秒）。0 ならなし
+    daily_limit: u64,
 }
 
 #[tauri::command]
-fn board(app: AppHandle, recent_since: i64) -> BoardView {
+fn board(app: AppHandle) -> BoardView {
     with_inner(&app, |inner| {
+        let recent_since = inner.day_start(1);
         let board = inner.work.tracker().map(|t| t.board(recent_since));
+        let today = inner.today();
         BoardView {
+            today,
+            recent_since,
+            daily_limit: inner.settings.daily_limit_hours * 3600,
+            over_limit: inner.over_limit(today),
             failed: inner.work.failed() || !matches!(board, Some(Ok(_))),
             board: board.and_then(Result::ok).unwrap_or_default(),
             list_open: inner.settings.list_open,
@@ -195,6 +306,91 @@ fn board(app: AppHandle, recent_since: i64) -> BoardView {
             excluded: inner.work.excluded().map(|d| d.as_secs()),
         }
     })
+}
+
+impl Inner {
+    /// 今日が始まった時刻の、`back` 日前（UNIX 時間のミリ秒）
+    fn day_start(&self, back: u32) -> i64 {
+        let hour = self.settings.day_start_hour();
+        self.work
+            .tracker()
+            .and_then(|t| t.day_start(hour, back, SystemTime::now()).ok())
+            .unwrap_or_default()
+    }
+
+    /// 今日の作業時間（秒）
+    fn today(&self) -> i64 {
+        self.work
+            .tracker()
+            .and_then(|t| t.worked_since(self.day_start(0)).ok())
+            .unwrap_or_default()
+    }
+
+    fn over_limit(&self, today: i64) -> bool {
+        let limit = self.settings.daily_limit_hours as i64 * 3600;
+        limit > 0 && today >= limit
+    }
+}
+
+/// 休憩の前後に見せるもの
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Effort {
+    /// 選んでいる TODO
+    title: Option<String>,
+    /// 休まずに作業した時間（秒）
+    streak: u64,
+    today: i64,
+    over_limit: bool,
+}
+
+#[tauri::command]
+fn effort(app: AppHandle) -> Effort {
+    with_inner(&app, |inner| {
+        let today = inner.today();
+        let board = inner.work.tracker().and_then(|t| t.board(i64::MAX).ok());
+        Effort {
+            title: board.and_then(|board| {
+                let task = board.current?.title;
+                Some(match board.current_step {
+                    Some(step) => match board.current_page {
+                        Some(page) => format!("{task} › {} #{page}", step.title),
+                        None => format!("{task} › {}", step.title),
+                    },
+                    None => task,
+                })
+            }),
+            streak: inner.work.streak().as_secs(),
+            today,
+            over_limit: inner.over_limit(today),
+        }
+    })
+}
+
+/// 時間が来たあとの「休憩する」
+#[tauri::command]
+fn take_break(app: AppHandle) {
+    update(&app, |work, now| {
+        if work.waiting_for_break() {
+            work.take_break(now);
+        }
+    });
+}
+
+/// 時間が来たあとの「あと 5 分だけ」
+#[tauri::command]
+fn extend_work(app: AppHandle) {
+    update(&app, |work, now| work.extend(EXTENSION, now));
+}
+
+/// 休憩が終わったあとの「作業を再開」
+#[tauri::command]
+fn resume_work(app: AppHandle) {
+    update(&app, |work, now| {
+        if work.rest().is_some() {
+            work.toggle(now);
+        }
+    });
 }
 
 #[tauri::command]
@@ -225,7 +421,142 @@ fn reorder_tasks(app: AppHandle, ids: Vec<i64>) {
 
 #[tauri::command]
 fn start_task(app: AppHandle, id: i64) {
-    update(&app, |work, now| work.start_task(id, now));
+    start(&app, |work, now| work.start_task(id, now));
+}
+
+#[tauri::command]
+fn start_step(app: AppHandle, id: i64) {
+    start(&app, |work, now| work.start_step(id, now));
+}
+
+#[tauri::command]
+fn start_page(app: AppHandle, step: i64, page: Option<i64>) {
+    start(&app, |work, now| work.start_page(step, page, now));
+}
+
+#[tauri::command]
+fn set_page_done(app: AppHandle, step: i64, page: i64, done: bool) {
+    update(&app, |work, now| work.set_page_done(step, page, done, now));
+}
+
+/// ページ数を変える。0 ならページを使わない
+#[tauri::command]
+fn set_pages(app: AppHandle, task: i64, pages: i64) {
+    update(&app, |work, now| {
+        work.edit(|t| t.set_pages(task, Some(pages), now))
+    });
+}
+
+/// 一覧から始める（一時停止する）
+fn start(app: &AppHandle, f: impl FnOnce(&mut Work, SystemTime)) {
+    let (started, _) = update(app, |work, now| {
+        f(work, now);
+        work.working()
+    });
+    // 一時停止したときは、続けて一覧を使うかもしれないので閉じない
+    let close = with_inner(app, |inner| {
+        started && inner.settings.list_open && inner.settings.close_list_on_start()
+    });
+    if close {
+        arrange(app, |settings| settings.list_open = false);
+        let _ = app.emit_to(MAIN, "board", ());
+    }
+}
+
+/// TODO の工程とテンプレート。終わったか、消した TODO なら null
+#[tauri::command]
+fn task_steps(app: AppHandle, task: i64) -> Option<Steps> {
+    with_inner(&app, |inner| inner.work.tracker()?.steps(task).ok()?)
+}
+
+#[tauri::command]
+fn task_review(app: AppHandle, task: i64) -> Option<Review> {
+    with_inner(&app, |inner| {
+        let hour = inner.settings.day_start_hour();
+        let tracker = inner.work.tracker()?;
+        tracker.review(task, hour, SystemTime::now()).ok()?
+    })
+}
+
+/// `end`（`YYYY-MM-DD`。null なら今日）までの `count` 日
+#[tauri::command]
+fn wave(app: AppHandle, end: Option<String>, count: u32) -> Option<Wave> {
+    with_inner(&app, |inner| {
+        let hour = inner.settings.day_start_hour();
+        let tracker = inner.work.tracker()?;
+        let count = count.clamp(1, 366);
+        tracker
+            .wave(end.as_deref(), count, hour, SystemTime::now())
+            .ok()
+    })
+}
+
+#[tauri::command]
+fn set_due(app: AppHandle, task: i64, day: Option<String>) {
+    update(&app, |work, _| {
+        work.edit(|t| t.set_due(task, day.as_deref()))
+    });
+}
+
+#[tauri::command]
+fn set_rushed_from(app: AppHandle, task: i64, day: Option<String>) {
+    update(&app, |work, _| {
+        work.edit(|t| t.set_rushed_from(task, day.as_deref()))
+    });
+}
+
+#[tauri::command]
+fn add_step(app: AppHandle, task: i64, title: String) {
+    update(&app, |work, _| work.edit(|t| t.add_step(task, &title)));
+}
+
+#[tauri::command]
+fn rename_step(app: AppHandle, id: i64, title: String) {
+    update(&app, |work, _| work.edit(|t| t.rename_step(id, &title)));
+}
+
+#[tauri::command]
+fn reorder_steps(app: AppHandle, ids: Vec<i64>) {
+    update(&app, |work, _| work.edit(|t| t.reorder_steps(&ids)));
+}
+
+#[tauri::command]
+fn set_step_done(app: AppHandle, id: i64, done: bool) {
+    update(&app, |work, now| work.set_step_done(id, done, now));
+}
+
+#[tauri::command]
+fn delete_step(app: AppHandle, id: i64) {
+    update(&app, |work, now| work.delete_step(id, now));
+    let _ = app.emit_to(MAIN, "step-deleted", id);
+}
+
+#[tauri::command]
+fn restore_step(app: AppHandle, id: i64) {
+    update(&app, |work, now| {
+        work.edit(|t| t.set_step_deleted(id, false, now))
+    });
+}
+
+#[tauri::command]
+fn apply_template(app: AppHandle, task: i64, template: i64) {
+    update(&app, |work, _| {
+        work.edit(|t| t.apply_template(task, template))
+    });
+}
+
+#[tauri::command]
+fn save_template(app: AppHandle, task: i64, title: String) {
+    update(&app, |work, now| {
+        work.edit(|t| t.save_template(task, &title, now))
+    });
+}
+
+#[tauri::command]
+fn set_template_deleted(app: AppHandle, id: i64, deleted: bool) {
+    update(&app, |work, now| {
+        work.edit(|t| t.set_template_deleted(id, deleted, now))
+    });
 }
 
 #[tauri::command]
@@ -329,58 +660,99 @@ fn arrange(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
 }
 
 /// 右クリックのメニュー。WinForms 版ではタイトルバーのメニューにあった「常に最前面」。
-/// TODO の上では「削除」も出す
+/// TODO の上では「工程」と「削除」、工程の上では「削除」も出す
 #[tauri::command]
-fn show_menu(app: AppHandle, window: tauri::Window, task: Option<i64>) -> Result<(), String> {
-    let settings = with_inner(&app, |inner| inner.settings.clone());
-    let item = CheckMenuItem::with_id(
-        &app,
-        MENU_TOP_MOST,
-        text::top_most(),
-        true,
-        settings.top_most,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let at_bottom = CheckMenuItem::with_id(
-        &app,
-        MENU_TIMER_AT_BOTTOM,
-        text::timer_at_bottom(),
-        true,
-        settings.timer_at_bottom,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let menu = Menu::new(&app).map_err(|e| e.to_string())?;
-    if let Some(id) = task {
-        let delete = MenuItem::with_id(
-            &app,
-            format!("{MENU_DELETE_TASK}{id}"),
-            text::delete_task(),
-            true,
-            None::<&str>,
-        )
-        .map_err(|e| e.to_string())?;
-        let separator = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
-        menu.append_items(&[&delete, &separator])
-            .map_err(|e| e.to_string())?;
+fn show_menu(
+    app: AppHandle,
+    window: tauri::Window,
+    task: Option<i64>,
+    step: Option<i64>,
+) -> Result<(), String> {
+    let entries = match (task, step) {
+        (Some(id), _) => task_menu(&app, id),
+        (_, Some(id)) => step_menu(&app, id),
+        _ => settings_menu(&app),
+    };
+    menu::popup(&app, &window, entries).map_err(|e| e.to_string())
+}
+
+fn task_menu(app: &AppHandle, id: i64) -> Vec<Entry> {
+    let done = with_inner(app, |inner| inner.work.tracker()?.is_done(id).ok());
+    // 完了した TODO では、同じ画面に振り返りだけが出る
+    let open = if done == Some(true) {
+        text::review()
+    } else {
+        text::steps()
+    };
+    vec![
+        Entry::item(format!("{MENU_STEPS}{id}"), open),
+        Entry::item(format!("{MENU_DELETE_TASK}{id}"), text::delete_task()),
+    ]
+}
+
+fn step_menu(app: &AppHandle, id: i64) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    // ページを使っていなければ None
+    let per_page = with_inner(app, |inner| inner.work.tracker()?.per_page(id).ok()?);
+    if let Some(per_page) = per_page {
+        entries.push(Entry::check(
+            format!("{MENU_PER_PAGE}{id}"),
+            text::per_page(),
+            per_page,
+        ));
     }
-    let idle = Submenu::new(&app, text::idle(), true).map_err(|e| e.to_string())?;
-    for minutes in IDLE_CHOICES {
-        let choice = CheckMenuItem::with_id(
-            &app,
+    entries.push(Entry::item(
+        format!("{MENU_DELETE_STEP}{id}"),
+        text::delete_task(),
+    ));
+    entries
+}
+
+fn settings_menu(app: &AppHandle) -> Vec<Entry> {
+    let settings = with_inner(app, |inner| inner.settings.clone());
+    let day_start = DAY_START_CHOICES.map(|hour| {
+        Entry::check(
+            format!("{MENU_DAY_START}{hour}"),
+            format!("{hour}:00"),
+            settings.day_start_hour() == hour,
+        )
+    });
+    let idle = IDLE_CHOICES.map(|minutes| {
+        Entry::check(
             format!("{MENU_IDLE}{minutes}"),
             text::idle_minutes(minutes),
-            true,
             settings.idle_minutes() == minutes,
-            None::<&str>,
         )
-        .map_err(|e| e.to_string())?;
-        idle.append(&choice).map_err(|e| e.to_string())?;
+    });
+    let mut entries = vec![
+        Entry::check(MENU_TOP_MOST, text::top_most(), settings.top_most),
+        Entry::check(
+            MENU_TIMER_AT_BOTTOM,
+            text::timer_at_bottom(),
+            settings.timer_at_bottom,
+        ),
+        Entry::check(
+            MENU_CLOSE_ON_START,
+            text::close_list_on_start(),
+            settings.close_list_on_start(),
+        ),
+        Entry::Separator,
+        pomodoro_menu(&settings),
+        Entry::submenu(text::idle(), idle.into()),
+        Entry::submenu(text::day_start(), day_start.into()),
+    ];
+    if with_inner(app, |inner| inner.work.tracker().is_some()) {
+        entries.push(Entry::Separator);
+        entries.push(Entry::item(MENU_WAVE, text::wave()));
+        entries.push(Entry::submenu(
+            text::export(),
+            vec![
+                Entry::item(MENU_EXPORT_RECORDS, text::export_records()),
+                Entry::item(MENU_EXPORT_SUMMARY, text::export_summary()),
+            ],
+        ));
     }
-    menu.append_items(&[&item, &at_bottom, &idle])
-        .map_err(|e| e.to_string())?;
-    window.popup_menu(&menu).map_err(|e| e.to_string())
+    entries
 }
 
 /// ページが描き終わったら呼ぶ。ウィンドウは描き終わるまで隠しておく（白く光らないように）
@@ -398,6 +770,7 @@ fn overlay_done(window: tauri::WebviewWindow) {
 /// 「時間です」の OK。全部のディスプレイの表示を閉じて、音を止める
 #[tauri::command]
 fn dismiss_alert(app: AppHandle) {
+    with_inner(&app, |inner| inner.alert = None);
     overlay::close(&app, overlay::Class::Alert);
     sound::stop();
 }
@@ -408,18 +781,59 @@ fn accent_color() -> Option<String> {
     platform::accent_color()
 }
 
+fn pomodoro_menu(settings: &Settings) -> Entry {
+    let mut entries = vec![Entry::check(
+        MENU_POMODORO,
+        text::pomodoro_enabled(),
+        settings.pomodoro(),
+    )];
+    if platform::CAN_PAUSE_MUSIC {
+        entries.push(Entry::check(
+            MENU_PAUSE_MUSIC,
+            text::pause_music(),
+            settings.pause_music(),
+        ));
+    }
+    let rest = REST_CHOICES.map(|minutes| {
+        Entry::check(
+            format!("{MENU_REST}{minutes}"),
+            text::minutes(minutes),
+            settings.rest_minutes() == minutes,
+        )
+    });
+    let limit = LIMIT_CHOICES.map(|hours| {
+        Entry::check(
+            format!("{MENU_LIMIT}{hours}"),
+            text::limit_hours(hours),
+            settings.daily_limit_hours == hours,
+        )
+    });
+    entries.extend([
+        Entry::Separator,
+        Entry::submenu(text::rest_length(), rest.into()),
+        Entry::submenu(text::daily_limit(), limit.into()),
+    ]);
+    Entry::submenu(text::pomodoro(), entries)
+}
+
+/// 設定を変えて、動いているタイマーにも効かせる
+fn configure(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
+    with_inner(app, |inner| {
+        change(&mut inner.settings);
+        inner.work.idle_limit = inner.settings.idle_limit();
+        inner.work.rest_length = inner.settings.rest_length();
+    });
+    let _ = app.emit_to(MAIN, "board", ());
+}
+
 /// 選んでいる TODO を外すときのメニュー。ここまでの時間を、その TODO に残すかどうかを選ぶ
 #[tauri::command]
 fn show_release_menu(app: AppHandle, window: tauri::Window) -> tauri::Result<()> {
-    let item = |id, label| MenuItem::with_id(&app, id, label, true, None::<&str>);
-    let menu = Menu::with_items(
-        &app,
-        &[
-            &item(MENU_RELEASE_KEEP, text::release_keep())?,
-            &item(MENU_RELEASE_TIME, text::release_time())?,
-        ],
-    )?;
-    window.popup_menu(&menu)
+    let entries = vec![
+        Entry::item(MENU_RELEASE_KEEP, text::release_keep()),
+        Entry::item(MENU_RELEASE_TIME, text::release_time()),
+    ];
+    menu::popup(&app, &window, entries)
 }
 
 fn toggle_top_most(app: &AppHandle) {
@@ -433,26 +847,55 @@ fn toggle_top_most(app: &AppHandle) {
 }
 
 fn spawn_ticker(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(TICK_INTERVAL);
+    std::thread::spawn(move || {
+        // 時間が来てから、全画面の表示を出すまで
+        let mut waiting_since: Option<Instant> = None;
+        let mut pointer_used = Instant::now();
+        loop {
+            std::thread::sleep(TICK_INTERVAL);
 
-        let (tick, _) = {
             let idle = platform::idle();
-            update(&app, |work, now| work.tick(now, idle))
-        };
+            let (tick, _) = update(&app, |work, now| work.tick(now, idle));
 
-        if tick.finished {
-            let app2 = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                overlay::close(&app2, overlay::Class::Warning);
-                sound::start(&app2);
-                overlay::show(&app2, overlay::Kind::Alert);
-            });
-        } else if let Some(minutes) = tick.warning {
-            let app2 = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                overlay::show(&app2, overlay::Kind::Warning { minutes });
-            });
+            if tick.finished {
+                with_inner(&app, |inner| {
+                    inner.alert = Some(if inner.work.rest().is_some() {
+                        overlay::Alert::Rest
+                    } else if inner.work.waiting_for_break() {
+                        overlay::Alert::Work
+                    } else {
+                        overlay::Alert::Time
+                    });
+                });
+                waiting_since = Some(Instant::now());
+            } else if let Some(minutes) = tick.warning {
+                let app2 = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    overlay::show(&app2, overlay::Kind::Warning { minutes });
+                });
+            }
+
+            if platform::pointer_down() {
+                pointer_used = Instant::now();
+            }
+            if waiting_since.is_some_and(|since| {
+                pointer_used.elapsed() >= POINTER_REST || since.elapsed() >= POINTER_WAIT_LIMIT
+            }) {
+                waiting_since = None;
+                show_alert(&app);
+            }
+        }
+    });
+}
+
+/// 時間が来たことを、全画面で知らせる。待っている間に状態が変わっていたら出さない
+fn show_alert(app: &AppHandle) {
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(alert) = with_inner(&app2, |inner| inner.alert) {
+            overlay::close(&app2, overlay::Class::Warning);
+            sound::start(&app2);
+            overlay::show(&app2, overlay::Kind::Alert(alert));
         }
     });
 }
@@ -501,6 +944,136 @@ fn is_on_screen(app: &AppHandle, position: PhysicalPosition<i32>) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Export {
+    /// 1 つの区間を 1 行に
+    Records,
+    /// 1 つの工程を 1 行に
+    Summary,
+}
+
+/// 保存する場所を選んでもらって、CSV に書き出す。メインスレッドで呼ぶ（macOS では、そこでしか画面を作れない）
+fn export(app: &AppHandle, kind: Export) {
+    let today = with_inner(app, |inner| {
+        let hour = inner.settings.day_start_hour();
+        inner.work.tracker()?.today(hour, SystemTime::now()).ok()
+    });
+    let name = match kind {
+        Export::Records => "timer",
+        Export::Summary => text::summary_file(),
+    };
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(text::export_title())
+        .add_filter("CSV", &["csv"])
+        .set_file_name(format!("{name}-{}.csv", today.unwrap_or_default()));
+    // 親を決めないと、最前面のメインのウィンドウの裏に隠れる
+    if let Some(window) = app.get_webview_window(MAIN) {
+        dialog = dialog.set_parent(&window);
+    }
+    let file = dialog.save_file();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(file) = file.await else {
+            return;
+        };
+        if let Err(error) = write_csv(&app, kind, file.path()) {
+            let _ = app
+                .clone()
+                .run_on_main_thread(move || show_export_error(&app, &error));
+        }
+    });
+}
+
+fn write_csv(app: &AppHandle, kind: Export, path: &Path) -> Result<(), String> {
+    let csv = with_inner(app, |inner| {
+        let hour = inner.settings.day_start_hour();
+        let tracker = inner.work.tracker()?;
+        Some(match kind {
+            Export::Records => tracker
+                .records(hour)
+                .map(|records| export::csv(&records, &text::csv_labels())),
+            Export::Summary => tracker
+                .reviews(hour, SystemTime::now())
+                .map(|reviews| export::summary_csv(&reviews, &text::summary_header())),
+        })
+    });
+    let csv = csv
+        .unwrap_or(Ok(String::new()))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(path, csv).map_err(|e| e.to_string())
+}
+
+fn show_export_error(app: &AppHandle, error: &str) {
+    let mut dialog = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(text::app_title())
+        .set_description(format!("{}\n\n{error}", text::export_failed()));
+    if let Some(window) = app.get_webview_window(MAIN) {
+        dialog = dialog.set_parent(&window);
+    }
+    let shown = dialog.show();
+    tauri::async_runtime::spawn(async move {
+        shown.await;
+    });
+}
+
+/// メニューの項目を選んだ
+fn on_menu(app: &AppHandle, id: &str) {
+    if id == MENU_WAVE {
+        let _ = app.emit_to(MAIN, "open-wave", ());
+    } else if id == MENU_EXPORT_RECORDS {
+        export(app, Export::Records);
+    } else if id == MENU_EXPORT_SUMMARY {
+        export(app, Export::Summary);
+    } else if id == MENU_TOP_MOST {
+        toggle_top_most(app);
+    } else if id == MENU_TIMER_AT_BOTTOM {
+        arrange(app, |s| s.timer_at_bottom = !s.timer_at_bottom);
+        let _ = app.emit_to(MAIN, "board", ());
+    } else if let Some(id) = id.strip_prefix(MENU_STEPS) {
+        let _ = app.emit_to(MAIN, "open-steps", id.parse::<i64>().ok());
+    } else if let Some(id) = id.strip_prefix(MENU_PER_PAGE) {
+        if let Ok(id) = id.parse() {
+            update(app, |work, now| work.edit(|t| t.toggle_per_page(id, now)));
+        }
+    } else if let Some(id) = id.strip_prefix(MENU_DELETE_STEP) {
+        if let Ok(id) = id.parse() {
+            delete_step(app.clone(), id);
+        }
+    } else if id == MENU_CLOSE_ON_START {
+        configure(app, |s| {
+            s.close_list_on_start = Some(!s.close_list_on_start())
+        });
+    } else if let Some(hour) = id.strip_prefix(MENU_DAY_START) {
+        if let Ok(hour) = hour.parse() {
+            configure(app, |s| s.day_start_hour = hour);
+        }
+    } else if let Some(minutes) = id.strip_prefix(MENU_IDLE) {
+        if let Ok(minutes) = minutes.parse() {
+            configure(app, |s| s.idle_minutes = Some(minutes));
+        }
+    } else if let Some(minutes) = id.strip_prefix(MENU_REST) {
+        if let Ok(minutes) = minutes.parse() {
+            configure(app, |s| s.rest_minutes = Some(minutes));
+        }
+    } else if let Some(hours) = id.strip_prefix(MENU_LIMIT) {
+        if let Ok(hours) = hours.parse() {
+            configure(app, |s| s.daily_limit_hours = hours);
+        }
+    } else if id == MENU_POMODORO {
+        configure(app, |s| s.pomodoro = Some(!s.pomodoro()));
+    } else if id == MENU_PAUSE_MUSIC {
+        configure(app, |s| s.pause_music = Some(!s.pause_music()));
+    } else if id == MENU_RELEASE_KEEP || id == MENU_RELEASE_TIME {
+        let keep_time = id == MENU_RELEASE_KEEP;
+        update(app, |work, now| work.release(keep_time, now));
+    } else if let Some(task) = id.strip_prefix(MENU_DELETE_TASK) {
+        if let Ok(task) = task.parse() {
+            delete_task(app.clone(), task);
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -517,8 +1090,30 @@ pub fn run() {
             set_task_done,
             delete_task,
             restore_task,
+            start_step,
+            start_page,
+            set_page_done,
+            set_pages,
+            task_steps,
+            task_review,
+            wave,
+            set_due,
+            set_rushed_from,
+            add_step,
+            rename_step,
+            reorder_steps,
+            set_step_done,
+            delete_step,
+            restore_step,
+            apply_template,
+            save_template,
+            set_template_deleted,
             name_work,
             answer_away,
+            effort,
+            take_break,
+            extend_work,
+            resume_work,
             set_list_open,
             show_menu,
             show_release_menu,
@@ -526,31 +1121,17 @@ pub fn run() {
             overlay_done,
             dismiss_alert,
             accent_color,
+            menu::menu_ready,
+            menu::menu_shown,
+            menu::menu_closed,
         ])
-        .on_menu_event(|app, event| {
-            let id = event.id().as_ref();
-            if id == MENU_TOP_MOST {
-                toggle_top_most(app);
-            } else if id == MENU_TIMER_AT_BOTTOM {
-                arrange(app, |s| s.timer_at_bottom = !s.timer_at_bottom);
-                let _ = app.emit_to(MAIN, "board", ());
-            } else if let Some(minutes) = id.strip_prefix(MENU_IDLE) {
-                if let Ok(minutes) = minutes.parse() {
-                    with_inner(app, |inner| {
-                        inner.settings.idle_minutes = Some(minutes);
-                        inner.work.idle_limit = inner.settings.idle_limit();
-                    });
-                }
-            } else if id == MENU_RELEASE_KEEP || id == MENU_RELEASE_TIME {
-                let keep_time = id == MENU_RELEASE_KEEP;
-                update(app, |work, now| work.release(keep_time, now));
-            } else if let Some(task) = id.strip_prefix(MENU_DELETE_TASK) {
-                if let Ok(task) = task.parse() {
-                    delete_task(app.clone(), task);
+        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+        .on_window_event(|window, event| {
+            if window.label() == menu::LABEL {
+                if let WindowEvent::Focused(false) = event {
+                    let _ = window.emit_to(menu::LABEL, "menu-blur", ());
                 }
             }
-        })
-        .on_window_event(|window, event| {
             if window.label() != MAIN {
                 return;
             }
@@ -578,6 +1159,7 @@ pub fn run() {
 
             let mut work = Work::new(Session::new(countdown), settings::open_tracker(handle));
             work.idle_limit = settings.idle_limit();
+            work.rest_length = settings.rest_length();
 
             // ウィンドウのイベントが状態を読むので、ウィンドウより先に置く
             app.manage(AppData(Mutex::new(Inner {
@@ -586,8 +1168,11 @@ pub fn run() {
                 shown: None,
                 shown_failed: false,
                 opened: None,
+                alert: None,
             })));
             build_main_window(handle, &settings)?;
+            // 作れなければ、標準のメニューを出す
+            let _ = menu::prepare(handle);
             spawn_ticker(handle.clone());
             Ok(())
         })
@@ -636,9 +1221,216 @@ mod text {
     pub fn idle_minutes(minutes: u64) -> String {
         match (is_japanese(), minutes) {
             (true, 0) => "止めない".into(),
-            (true, _) => format!("{minutes}分"),
             (false, 0) => "Never".into(),
-            (false, _) => format!("{minutes} min"),
+            _ => self::minutes(minutes),
+        }
+    }
+
+    pub fn minutes(minutes: u64) -> String {
+        if is_japanese() {
+            format!("{minutes}分")
+        } else {
+            format!("{minutes} min")
+        }
+    }
+
+    pub fn limit_hours(hours: u64) -> String {
+        match (is_japanese(), hours) {
+            (true, 0) => "なし".into(),
+            (true, _) => format!("{hours}時間"),
+            (false, 0) => "None".into(),
+            (false, _) => format!("{hours} hours"),
+        }
+    }
+
+    pub fn pomodoro() -> &'static str {
+        if is_japanese() {
+            "休憩"
+        } else {
+            "Breaks"
+        }
+    }
+
+    pub fn pomodoro_enabled() -> &'static str {
+        if is_japanese() {
+            "作業の時間が来たら休憩する"
+        } else {
+            "Take a break when time is up"
+        }
+    }
+
+    pub fn pause_music() -> &'static str {
+        if is_japanese() {
+            "休憩中は Apple Music を止める"
+        } else {
+            "Pause Apple Music during breaks"
+        }
+    }
+
+    pub fn rest_length() -> &'static str {
+        if is_japanese() {
+            "休憩の長さ"
+        } else {
+            "Break length"
+        }
+    }
+
+    pub fn daily_limit() -> &'static str {
+        if is_japanese() {
+            "1日の作業時間の上限"
+        } else {
+            "Daily limit"
+        }
+    }
+
+    pub fn export() -> &'static str {
+        if is_japanese() {
+            "CSVに書き出す"
+        } else {
+            "Export to CSV"
+        }
+    }
+
+    pub fn export_records() -> &'static str {
+        if is_japanese() {
+            "記録…"
+        } else {
+            "Records…"
+        }
+    }
+
+    pub fn export_summary() -> &'static str {
+        if is_japanese() {
+            "工程ごとの集計…"
+        } else {
+            "Summary by step…"
+        }
+    }
+
+    /// 集計のファイル名の、日付の前
+    pub fn summary_file() -> &'static str {
+        if is_japanese() {
+            "timer-集計"
+        } else {
+            "timer-summary"
+        }
+    }
+
+    pub fn summary_header() -> [&'static str; 12] {
+        if is_japanese() {
+            [
+                "タスク",
+                "工程",
+                "時間（分）",
+                "完了した数",
+                "全部の数",
+                "1つあたりの平均（分）",
+                "最短（分）",
+                "最長（分）",
+                "残りの見込み・下限（分）",
+                "残りの見込み・上限（分）",
+                "最初の日",
+                "最後の日",
+            ]
+        } else {
+            [
+                "Task",
+                "Step",
+                "Minutes",
+                "Done",
+                "Total",
+                "Average minutes",
+                "Shortest minutes",
+                "Longest minutes",
+                "Minutes left (low)",
+                "Minutes left (high)",
+                "First day",
+                "Last day",
+            ]
+        }
+    }
+
+    pub fn review() -> &'static str {
+        if is_japanese() {
+            "振り返り"
+        } else {
+            "Review"
+        }
+    }
+
+    pub fn wave() -> &'static str {
+        if is_japanese() {
+            "日ごとの記録"
+        } else {
+            "Day by day"
+        }
+    }
+
+    pub fn day_start() -> &'static str {
+        if is_japanese() {
+            "1日の始まり"
+        } else {
+            "Day starts at"
+        }
+    }
+
+    pub fn export_title() -> &'static str {
+        if is_japanese() {
+            "CSVに書き出す"
+        } else {
+            "Export to CSV"
+        }
+    }
+
+    pub fn export_failed() -> &'static str {
+        if is_japanese() {
+            "書き出せませんでした。同じファイルをほかのアプリで開いていたら、閉じてからもう一度試してください。"
+        } else {
+            "Couldn't export the records. If the file is open in another app, close it and try again."
+        }
+    }
+
+    pub fn csv_labels() -> timer_core::export::Labels {
+        if is_japanese() {
+            timer_core::export::Labels {
+                header: [
+                    "日付",
+                    "開始",
+                    "終了",
+                    "時間（分）",
+                    "種類",
+                    "タスク",
+                    "工程",
+                    "番号",
+                    "終わり方",
+                ],
+                work: "作業",
+                rest: "休憩",
+                ended_by: |reason| match reason {
+                    "finished" => "時間切れ",
+                    "paused" => "一時停止",
+                    "reset" => "リセット",
+                    "switched" => "切り替え",
+                    "done" => "完了",
+                    "deleted" => "削除",
+                    "released" => "作業を外した",
+                    "closed" => "アプリを終了",
+                    "slept" => "スリープ",
+                    "idle" => "離席",
+                    "break" => "休憩を開始",
+                    "resumed" => "作業を再開",
+                    other => other,
+                },
+            }
+        } else {
+            timer_core::export::Labels {
+                header: [
+                    "Date", "Start", "End", "Minutes", "Type", "Task", "Step", "Number", "Ended by",
+                ],
+                work: "Work",
+                rest: "Break",
+                ended_by: |reason| reason,
+            }
         }
     }
 
@@ -663,6 +1455,82 @@ mod text {
             "タイマーを一覧の下に置く"
         } else {
             "Timer below the list"
+        }
+    }
+
+    /// メニューの、工程の画面を開く項目
+    pub fn steps() -> &'static str {
+        if is_japanese() {
+            "工程"
+        } else {
+            "Steps"
+        }
+    }
+
+    /// ページ、コマ、枚数など、何を数えるときにも使えるように「番号」と呼ぶ
+    pub fn per_page() -> &'static str {
+        if is_japanese() {
+            "番号ごとに進める"
+        } else {
+            "Track by number"
+        }
+    }
+
+    /// 最初から入れておく、工程のテンプレート
+    /// 名前の後ろは、ページごとに進める工程かどうか
+    pub fn default_templates() -> [(&'static str, &'static [(&'static str, bool)]); 2] {
+        if is_japanese() {
+            [
+                (
+                    "イラスト",
+                    &[
+                        ("ラフ", true),
+                        ("線画", true),
+                        ("塗り", true),
+                        ("仕上げ", true),
+                    ],
+                ),
+                (
+                    "マンガ",
+                    &[
+                        ("プロット", false),
+                        ("ネーム", true),
+                        ("下書き", true),
+                        ("ペン入れ", true),
+                        ("仕上げ", true),
+                    ],
+                ),
+            ]
+        } else {
+            [
+                (
+                    "Illustration",
+                    &[
+                        ("Rough", true),
+                        ("Line art", true),
+                        ("Color", true),
+                        ("Finish", true),
+                    ],
+                ),
+                (
+                    "Comic",
+                    &[
+                        ("Plot", false),
+                        ("Storyboard", true),
+                        ("Pencils", true),
+                        ("Inks", true),
+                        ("Finish", true),
+                    ],
+                ),
+            ]
+        }
+    }
+
+    pub fn close_list_on_start() -> &'static str {
+        if is_japanese() {
+            "作業を始めたら一覧を閉じる"
+        } else {
+            "Close the list when starting a task"
         }
     }
 

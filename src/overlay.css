@@ -42,14 +42,42 @@ body.alert #message {
   transform: translateY(calc(-50% - 30px));
 }
 
-#ok {
+#detail {
   position: absolute;
-  left: 50%;
+  left: 0;
+  right: 0;
+  top: calc(50% + 8px);
+  margin: 0;
+  padding: 0 10%;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14pt;
+}
+
+#buttons {
+  position: absolute;
+  left: 0;
+  right: 0;
   top: calc(50% + 18px);
-  width: 90px;
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+}
+
+#detail:not([hidden]) + #buttons {
+  top: calc(50% + 52px);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#buttons button {
+  min-width: 90px;
   height: 28px;
-  padding: 0;
-  transform: translateX(-50%);
+  padding: 0 14px;
   border: 1px solid rgb(120 190 255);
   border-radius: 4px;
   background: rgb(60 150 255);
@@ -59,15 +87,24 @@ body.alert #message {
   cursor: pointer;
 }
 
-#ok:hover {
+#buttons #other {
+  border-color: rgb(255 255 255 / 55%);
+  background: rgb(255 255 255 / 12%);
+}
+
+#buttons #other:hover {
+  background: rgb(255 255 255 / 22%);
+}
+
+#buttons #ok:hover {
   background: rgb(82 166 255);
 }
 
-#ok:active {
+#buttons #ok:active {
   background: rgb(25 118 210);
 }
 
-#ok:focus-visible {
+#buttons button:focus-visible {
   outline: 2px solid #fff;
   outline-offset: 2px;
 }

@@ -7,6 +7,7 @@ use crate::countdown::{ceil_secs, Countdown, TimerState};
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(60 * 60);
 
 const DEFAULT_IDLE_MINUTES: u64 = 5;
+const DEFAULT_REST_MINUTES: u64 = 5;
 
 /// `settings.json` の中身。項目名は WinForms 版（System.Text.Json の既定の PascalCase）と同じにしてあるので、
 /// 前の版の設定ファイルをそのまま読める。
@@ -25,9 +26,45 @@ pub struct Settings {
     pub timer_at_bottom: bool,
     /// 作業中に無操作がこの分だけ続いたら、離席とみなして止める。0 なら止めない。未設定なら既定の長さ
     pub idle_minutes: Option<u64>,
+    /// 作業のあとに休憩するか。未設定ならする
+    pub pomodoro: Option<bool>,
+    pub rest_minutes: Option<u64>,
+    /// 1 日の作業時間の上限。0 ならなし
+    pub daily_limit_hours: u64,
+    /// 休憩中は音楽を止めるか。未設定なら止める
+    pub pause_music: Option<bool>,
+    /// 一覧から作業を始めたら、一覧を閉じるか。未設定なら閉じる
+    pub close_list_on_start: Option<bool>,
+    /// 1 日の始まりの時刻。夜をまたいで作業しても、同じ日に数えられるように
+    pub day_start_hour: u32,
 }
 
 impl Settings {
+    pub fn pomodoro(&self) -> bool {
+        self.pomodoro.unwrap_or(true)
+    }
+
+    pub fn rest_minutes(&self) -> u64 {
+        self.rest_minutes.unwrap_or(DEFAULT_REST_MINUTES).max(1)
+    }
+
+    pub fn rest_length(&self) -> Option<Duration> {
+        self.pomodoro()
+            .then(|| Duration::from_secs(self.rest_minutes() * 60))
+    }
+
+    pub fn close_list_on_start(&self) -> bool {
+        self.close_list_on_start.unwrap_or(true)
+    }
+
+    pub fn pause_music(&self) -> bool {
+        self.pause_music.unwrap_or(true)
+    }
+
+    pub fn day_start_hour(&self) -> u32 {
+        self.day_start_hour.min(23)
+    }
+
     pub fn idle_minutes(&self) -> u64 {
         self.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES)
     }

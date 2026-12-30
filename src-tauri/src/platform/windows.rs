@@ -98,3 +98,47 @@ pub fn idle() -> Option<std::time::Duration> {
     let millis = if millis > u32::MAX / 2 { 0 } else { millis };
     Some(std::time::Duration::from_millis(millis.into()))
 }
+
+pub fn pointer_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+
+    // 押されていると、最上位のビットが立って負になる
+    [VK_LBUTTON, VK_RBUTTON]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+}
+
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as MediaSession,
+    GlobalSystemMediaTransportControlsSessionManager as MediaSessions,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+};
+
+/// Apple Music のうち、`status` の状態のもの。ほかのアプリの動画などは触らない
+fn apple_music(status: PlaybackStatus) -> windows::core::Result<Vec<MediaSession>> {
+    let mut found = Vec::new();
+    for session in MediaSessions::RequestAsync()?.get()?.GetSessions()? {
+        let id = session.SourceAppUserModelId()?.to_string();
+        if id.starts_with("AppleInc.AppleMusic")
+            && session.GetPlaybackInfo()?.PlaybackStatus()? == status
+        {
+            found.push(session);
+        }
+    }
+    Ok(found)
+}
+
+pub fn pause_music() -> windows::core::Result<bool> {
+    let mut paused = false;
+    for session in apple_music(PlaybackStatus::Playing)? {
+        paused |= session.TryPauseAsync()?.get()?;
+    }
+    Ok(paused)
+}
+
+pub fn resume_music() -> windows::core::Result<()> {
+    for session in apple_music(PlaybackStatus::Paused)? {
+        session.TryPlayAsync()?.get()?;
+    }
+    Ok(())
+}

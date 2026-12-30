@@ -22,10 +22,14 @@ timer-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["macos-private-api"] }
+# 既定の xdg-portal は、使わない Linux 用の部品をたくさん連れてくる
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 sys-locale = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
+  "Foundation_Collections",
+  "Media_Control",
   "Win32_Media_Audio",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",

@@ -97,6 +97,12 @@ impl Countdown {
         self.state = TimerState::Running;
     }
 
+    /// リセットしたときに戻る時間は変えずに、`duration` だけ計る
+    pub fn extend(&mut self, duration: Duration, now: SystemTime) {
+        self.remaining = duration;
+        self.start(now);
+    }
+
     pub fn pause(&mut self, now: SystemTime) {
         if self.state != TimerState::Running {
             return;
@@ -184,6 +190,11 @@ impl Session {
                 self.previous_remaining = Some(ceil_secs(self.countdown.remaining(now)));
             }
         }
+    }
+
+    pub fn extend(&mut self, duration: Duration, now: SystemTime) {
+        self.countdown.extend(duration, now);
+        self.previous_remaining = Some(ceil_secs(duration));
     }
 
     pub fn reset(&mut self) {

@@ -20,10 +20,10 @@
       </div>
     </main>
     <div class="work">
-      <button id="work-title" type="button"><span id="work-text"></span></button>
+      <button id="work-title" type="button"><span id="work-text"></span><span id="work-step" hidden></span></button>
       <input id="work-name" type="text" maxlength="200" spellcheck="false" autocomplete="off" hidden />
       <button id="work-release" class="icon" type="button" aria-haspopup="menu" hidden></button>
-      <span id="work-spent"></span>
+      <div class="times"><span id="work-spent"></span><button id="work-today" type="button"></button></div>
       <button id="list-toggle" class="icon" type="button" aria-expanded="false" aria-controls="list"></button>
       <div id="away" hidden>
         <span id="away-text" role="status"></span>
@@ -32,12 +32,74 @@
       </div>
     </div>
     <section id="list" hidden>
+      <div id="steps-head" hidden>
+        <button id="steps-back" class="icon" type="button"></button>
+        <button id="steps-title" type="button"></button>
+        <span id="steps-total"></span>
+      </div>
+      <div id="wave-head" hidden>
+        <button id="wave-back" class="icon" type="button"></button>
+        <span id="wave-title"></span>
+      </div>
+      <div id="steps-tabs" hidden>
+        <button id="tab-steps" type="button"></button>
+        <button id="tab-pages" type="button"></button>
+        <button id="tab-review" type="button"></button>
+        <button id="page-count" type="button"></button>
+        <input id="page-count-edit" type="number" min="0" max="999" hidden />
+      </div>
       <input id="new-task" type="text" maxlength="200" spellcheck="false" autocomplete="off" />
       <div id="scroll">
         <div id="rows"></div>
+        <div id="page-table" hidden></div>
+        <div id="review" hidden>
+          <div id="forecast"></div>
+          <div id="due-row" class="pair">
+            <span id="due-label"></span>
+            <button id="due-clear" type="button"></button>
+            <input id="due" type="date" max="9999-12-31" />
+          </div>
+          <p id="verdict" role="status" hidden></p>
+          <div id="review-head" class="pair">
+            <span id="review-total"></span>
+            <span id="review-period" class="value"></span>
+          </div>
+          <div id="review-steps"></div>
+          <h2 id="strips-head"></h2>
+          <div id="strips"></div>
+          <div id="rushed-row">
+            <div class="pair"><span id="rushed-label"></span><select id="rushed"></select></div>
+            <p id="rushed-note" class="label"></p>
+          </div>
+        </div>
+        <div id="wave" hidden>
+          <div id="wave-nav">
+            <button id="wave-prev" class="icon" type="button"></button>
+            <span id="wave-range" aria-live="polite"></span>
+            <button id="wave-next" class="icon" type="button"></button>
+          </div>
+          <div id="wave-chart">
+            <div id="wave-bars"></div>
+            <div id="wave-limit" hidden><span id="wave-limit-text"></span></div>
+          </div>
+          <div id="wave-detail"></div>
+        </div>
+        <div id="steps-foot" hidden>
+          <p id="other-time" hidden></p>
+          <h2 id="templates-head"></h2>
+          <div id="templates"></div>
+          <button id="use-pages" class="fold" type="button"></button>
+          <button id="save-template" class="fold" type="button"></button>
+          <input id="template-name" type="text" maxlength="200" spellcheck="false" autocomplete="off" hidden />
+        </div>
         <button id="older-toggle" class="fold" type="button" aria-controls="older" hidden></button>
         <div id="older" hidden></div>
         <button id="older-more" class="fold" type="button" hidden></button>
+      </div>
+      <div id="page-bar" hidden>
+        <span id="page-bar-text" aria-live="polite"></span>
+        <button id="page-done" type="button"></button>
+        <button id="page-start" type="button"></button>
       </div>
       <div id="notice" hidden>
         <span id="notice-text" role="status"></span>

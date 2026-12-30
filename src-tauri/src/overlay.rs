@@ -23,8 +23,18 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub enum Kind {
     /// 「あと N 分」。少し出て、自分で消える。フォーカスを奪わず、クリックも下に通す
     Warning { minutes: u64 },
-    /// 「時間です」。OK を押すまで消えない
-    Alert,
+    /// 「時間です」など。ボタンを押すまで消えない
+    Alert(Alert),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    /// ただのタイマーの時間が来た
+    Time,
+    /// 作業の時間が終わった。休憩するか、もう少し続けるかを選ぶ
+    Work,
+    /// 休憩が終わった
+    Rest,
 }
 
 /// 閉じるときに使う、表示の種類（「あと N 分」の分を除いたもの）
@@ -47,7 +57,7 @@ impl Kind {
     fn class(self) -> Class {
         match self {
             Kind::Warning { .. } => Class::Warning,
-            Kind::Alert => Class::Alert,
+            Kind::Alert(_) => Class::Alert,
         }
     }
 
@@ -55,7 +65,14 @@ impl Kind {
     fn init_script(self) -> String {
         let json = match self {
             Kind::Warning { minutes } => format!(r#"{{"kind":"warning","minutes":{minutes}}}"#),
-            Kind::Alert => r#"{"kind":"alert"}"#.to_string(),
+            Kind::Alert(alert) => {
+                let alert = match alert {
+                    Alert::Time => "time",
+                    Alert::Work => "work",
+                    Alert::Rest => "rest",
+                };
+                format!(r#"{{"kind":"alert","alert":"{alert}"}}"#)
+            }
         };
         format!("window.__OVERLAY__ = {json};")
     }
@@ -69,11 +86,12 @@ pub fn show(app: &AppHandle, kind: Kind) {
         Ok(monitors) if !monitors.is_empty() => monitors,
         _ => return,
     };
+    let is_alert = kind.class() == Class::Alert;
     let focus = focused_monitor_index(app, &monitors);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
 
     for (index, monitor) in monitors.iter().enumerate() {
-        let takes_focus = kind == Kind::Alert && index == focus;
+        let takes_focus = is_alert && index == focus;
 
         let scale = monitor.scale_factor();
         let position = monitor.position().to_logical::<f64>(scale);
@@ -102,7 +120,7 @@ pub fn show(app: &AppHandle, kind: Kind) {
         .focused(takes_focus)
         // `focused(false)` が効くのは作るときだけで、隠して作ったものをあとで `show` すると
         // アクティブになってしまう。「あと N 分」は、そもそもアクティブになれないようにする
-        .focusable(kind == Kind::Alert)
+        .focusable(is_alert)
         // 起動したままのアプリは自分を前に出せないことが多く、macOS では最初のクリックが
         // ウィンドウを前に出すだけで終わってしまう。OK の 1 回目のクリックを効かせる
         .accept_first_mouse(true)

@@ -19,7 +19,10 @@ fn path(app: &AppHandle) -> Option<PathBuf> {
 pub fn open_tracker(app: &AppHandle) -> Option<Tracker> {
     let dir = dir(app)?;
     let _ = std::fs::create_dir_all(&dir);
-    Tracker::open(&dir.join("timer.db")).ok()
+    let mut tracker = Tracker::open(&dir.join("timer.db")).ok()?;
+    // 入れられなくても、記録はできる
+    let _ = tracker.add_default_templates(&crate::text::default_templates());
+    Some(tracker)
 }
 
 pub fn load(app: &AppHandle) -> Option<Settings> {

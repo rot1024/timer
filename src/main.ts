@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { lang, text } from "./i18n";
-import { setRunning, startList, taskAt } from "./list";
+import { rowAt, setMode, startList } from "./list";
 import { adjustTime, formatTime, parseTime } from "./time";
 
 type Snapshot = {
+  /** overtime は、時間が来て、休憩するか続けるかを待っている */
+  mode: "work" | "overtime" | "rest";
   state: "idle" | "running" | "paused" | "finished";
   remaining: number;
   progress: number;
@@ -24,20 +26,25 @@ let editing = false;
 
 document.documentElement.lang = lang;
 if (/Mac/.test(navigator.userAgent)) document.documentElement.dataset.platform = "mac";
-reset.textContent = text.reset;
 
 function render(snapshot: Snapshot) {
   current = snapshot;
-  setRunning(snapshot.state === "running");
+  setMode(
+    snapshot.mode === "overtime" || (snapshot.mode === "work" && snapshot.state === "running"),
+    snapshot.mode === "rest",
+  );
   remain.textContent = formatTime(snapshot.remaining);
   remain.classList.toggle("editable", snapshot.canEdit);
   progress.style.width = `${snapshot.progress * 100}%`;
-  toggle.textContent =
-    snapshot.state === "running"
-      ? text.pause
-      : snapshot.state === "paused"
-        ? text.resume
-        : text.start;
+  toggle.textContent = toggleLabel(snapshot);
+  reset.textContent = snapshot.mode === "rest" ? text.endRest : text.reset;
+}
+
+function toggleLabel({ mode, state }: Snapshot): string {
+  if (mode === "rest") return text.resumeWork;
+  if (mode === "overtime") return text.takeBreak;
+  if (state === "running") return text.pause;
+  return state === "paused" ? text.resume : text.start;
 }
 
 function beginEdit() {
@@ -91,11 +98,11 @@ edit.addEventListener("keydown", (event) => {
 toggle.addEventListener("click", async () => render(await invoke<Snapshot>("toggle")));
 reset.addEventListener("click", async () => render(await invoke<Snapshot>("reset")));
 
-// WebView の右クリックメニューの代わりに、「常に最前面」のメニューを出す。TODO の上では「削除」も出る
+// WebView の右クリックメニューの代わりに、設定のメニューを出す。TODO や工程の行の上では、その行のメニューにする
 document.addEventListener("contextmenu", (event) => {
   if (event.target instanceof HTMLInputElement) return;
   event.preventDefault();
-  void invoke("show_menu", { task: taskAt(event.target) });
+  void invoke("show_menu", rowAt(event.target));
 });
 
 // Windows のアクセントカラーはアプリから読む。設定を変えたあとに戻ってきたら読み直す

@@ -51,6 +51,39 @@ pub fn idle() -> Duration {
     Duration::ZERO
 }
 
+/// マウスのボタンか、ペン先が押されているか
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn pointer_down() -> bool {
+    imp::pointer_down()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn pointer_down() -> bool {
+    false
+}
+
+/// 音楽を止められる OS か
+pub const CAN_PAUSE_MUSIC: bool = cfg!(target_os = "windows");
+
+/// Apple Music が鳴っていたら止める。止めたら true
+#[cfg(target_os = "windows")]
+pub fn pause_music() -> bool {
+    imp::pause_music().unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn resume_music() {
+    let _ = imp::resume_music();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn pause_music() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resume_music() {}
+
 /// ウィンドウの位置と大きさを変える。`outer` は枠を含む大きさ、`inner` は中身の大きさで、同じものを指す。
 /// Windows では、途中の姿が見えないように 1 回で変える
 #[cfg(target_os = "windows")]
