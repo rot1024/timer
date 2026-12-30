@@ -37,9 +37,40 @@ pub struct Settings {
     pub close_list_on_start: Option<bool>,
     /// 1 日の始まりの時刻。夜をまたいで作業しても、同じ日に数えられるように
     pub day_start_hour: u32,
+    /// 時間が来たときに鳴らすファイル。未設定なら、最初から入っている音
+    pub time_up_sound: Option<String>,
+    /// 休憩が終わったときに鳴らすファイル。未設定なら、最初から入っている音
+    pub rest_over_sound: Option<String>,
+    /// 音を、止めるまで繰り返すか。未設定なら繰り返さない（席を外している間、鳴り続けないように）
+    pub repeat_sound: Option<bool>,
+}
+
+/// 音を鳴らすとき
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    TimeUp,
+    RestOver,
 }
 
 impl Settings {
+    pub fn sound(&self, chime: Chime) -> Option<&str> {
+        match chime {
+            Chime::TimeUp => self.time_up_sound.as_deref(),
+            Chime::RestOver => self.rest_over_sound.as_deref(),
+        }
+    }
+
+    pub fn set_sound(&mut self, chime: Chime, file: Option<String>) {
+        match chime {
+            Chime::TimeUp => self.time_up_sound = file,
+            Chime::RestOver => self.rest_over_sound = file,
+        }
+    }
+
+    pub fn repeat_sound(&self) -> bool {
+        self.repeat_sound.unwrap_or(false)
+    }
+
     pub fn pomodoro(&self) -> bool {
         self.pomodoro.unwrap_or(true)
     }
@@ -129,6 +160,20 @@ mod tests {
         let countdown = settings.countdown();
         assert_eq!(countdown.state(), TimerState::Idle);
         assert_eq!(countdown.reset_duration(), Duration::from_secs(1));
+        assert_eq!(settings.sound(Chime::TimeUp), None);
+        assert!(!settings.repeat_sound());
+    }
+
+    #[test]
+    fn keeps_a_sound_for_each_chime() {
+        let mut settings = Settings::default();
+        settings.set_sound(Chime::RestOver, Some("/a/b.mp3".into()));
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut settings: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(settings.sound(Chime::TimeUp), None);
+        assert_eq!(settings.sound(Chime::RestOver), Some("/a/b.mp3"));
+        settings.set_sound(Chime::RestOver, None);
+        assert_eq!(settings.sound(Chime::RestOver), None);
     }
 
     #[test]

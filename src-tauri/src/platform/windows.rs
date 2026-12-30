@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -13,12 +14,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::Fold;
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Foundation::TypedEventHandler;
+use windows::Media::Core::MediaSource;
+use windows::Media::Playback::MediaPlayer;
+use windows::Storage::StorageFile;
 use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ASYNC, SND_FILENAME, SND_FLAGS, SND_LOOP, SND_NODEFAULT,
+    PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY, SND_NODEFAULT,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
@@ -44,27 +48,85 @@ pub fn accent_color() -> Option<String> {
     Some(format!("#{:06x}", value & 0x00ff_ffff))
 }
 
-/// `SoundPlayer.PlayLooping` と同じ `PlaySound` を使う。止めるまで鳴り続ける
-pub fn play_looping(path: &Path) {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` は NUL で終わるパスで、SND_ASYNC でも PlaySound が呼び出しの間にファイルを開く
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(wide.as_ptr()),
-            None,
-            SND_FILENAME | SND_ASYNC | SND_LOOP | SND_NODEFAULT,
-        );
+/// 鳴っている音楽プレーヤーと、鳴らすか止めるたびに変わる番号
+static PLAYER: Mutex<(u64, Option<MediaPlayer>)> = Mutex::new((0, None));
+
+fn player() -> MutexGuard<'static, (u64, Option<MediaPlayer>)> {
+    PLAYER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 部品の入っていない Windows でも鳴るように、`PlaySound` を使う
+pub fn play_wav(data: &'static [u8], repeat: bool) {
+    let mut flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT;
+    if repeat {
+        flags |= SND_LOOP;
     }
+    // SAFETY: `data` は WAV の中身で、鳴っている間もなくならない
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(data.as_ptr().cast()), None, flags);
+    }
+}
+
+/// ファイルを開くのに時間がかかることがあるので、別のスレッドで鳴らす
+pub fn play_file(path: &Path, repeat: bool, failed: impl FnOnce() + Send + 'static) {
+    let path = HSTRING::from(path);
+    let failed = Arc::new(Mutex::new(Some(failed)));
+    let fail = move || {
+        let failed = failed.lock().ok().and_then(|mut failed| failed.take());
+        if let Some(failed) = failed {
+            failed();
+        }
+    };
+    let turn = player().0;
+    std::thread::spawn(move || {
+        if start_player(&path, repeat, turn, fail.clone()).is_err() {
+            fail();
+        }
+    });
+}
+
+fn start_player(
+    path: &HSTRING,
+    repeat: bool,
+    turn: u64,
+    fail: impl Fn() + Send + 'static,
+) -> windows::core::Result<()> {
+    let file = StorageFile::GetFileFromPathAsync(path)?.get()?;
+    let new = MediaPlayer::new()?;
+    // 音楽アプリとして扱われて、キーボードの再生ボタンで動かないようにする
+    new.CommandManager()?.SetIsEnabled(false)?;
+    new.SetIsLoopingEnabled(repeat)?;
+    new.SetVolume(1.0)?;
+    new.MediaFailed(&TypedEventHandler::new(move |_, _| {
+        fail();
+        Ok(())
+    }))?;
+    new.SetSource(&MediaSource::CreateFromStorageFile(&file)?)?;
+
+    let mut player = player();
+    // 開いている間に止められていたら、鳴らさない
+    if player.0 == turn {
+        new.Play()?;
+        player.1 = Some(new);
+    } else {
+        let _ = new.Close();
+    }
+    Ok(())
 }
 
 pub fn stop_sound() {
     // SAFETY: NULL を渡すと、鳴っている音を止めるだけ
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+    }
+    let stopped = {
+        let mut player = player();
+        player.0 += 1;
+        player.1.take()
+    };
+    if let Some(player) = stopped {
+        let _ = player.Pause();
+        let _ = player.Close();
     }
 }
 

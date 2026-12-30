@@ -22,6 +22,7 @@ use tauri::{
 use timer_core::countdown::{ceil_secs, Session};
 use timer_core::export;
 use timer_core::placement;
+use timer_core::settings::Chime;
 use timer_core::tracker::review::{Review, Wave};
 use timer_core::tracker::Scope;
 use timer_core::tracker::{Board, Steps, Task};
@@ -51,6 +52,10 @@ const MENU_EXPORT: &str = "export:";
 const MENU_DAY_START: &str = "day-start:";
 /// 1 日の始まりの時刻
 const DAY_START_CHOICES: [u32; 6] = [0, 3, 5, 8, 10, 12];
+/// 後ろに、鳴らすときと、することが付く（`sound:time-up:choose`）
+const MENU_SOUND: &str = "sound:";
+const MENU_REPEAT_SOUND: &str = "repeat-sound";
+const CHIMES: [(Chime, &str); 2] = [(Chime::TimeUp, "time-up"), (Chime::RestOver, "rest-over")];
 const MENU_RELEASE_KEEP: &str = "release-keep";
 const MENU_RELEASE_TIME: &str = "release-time";
 /// 後ろに TODO の id が付く
@@ -765,6 +770,7 @@ fn settings_menu(app: &AppHandle) -> Vec<Entry> {
         ),
         Entry::Separator,
         pomodoro_menu(&settings),
+        sound_menu(&settings),
         Entry::submenu(text::idle(), idle.into()),
         Entry::submenu(text::day_start(), day_start.into()),
     ];
@@ -837,6 +843,103 @@ fn pomodoro_menu(settings: &Settings) -> Entry {
     Entry::submenu(text::pomodoro(), entries)
 }
 
+fn sound_menu(settings: &Settings) -> Entry {
+    let mut entries: Vec<_> = CHIMES
+        .iter()
+        .map(|&(chime, name)| {
+            let id = |action| format!("{MENU_SOUND}{name}:{action}");
+            let file = settings.sound(chime);
+            let mut entries = vec![Entry::check(
+                id("default"),
+                text::default_sound(),
+                file.is_none(),
+            )];
+            if let Some(file) = file {
+                let name = Path::new(file).file_name().unwrap_or_default();
+                entries.push(Entry::check(id("keep"), name.to_string_lossy(), true));
+            }
+            entries.extend([
+                Entry::item(id("choose"), text::choose_sound()),
+                Entry::Separator,
+                Entry::item(id("preview"), text::preview_sound()),
+            ]);
+            Entry::submenu(text::chime(chime), entries)
+        })
+        .collect();
+    entries.extend([
+        Entry::Separator,
+        Entry::check(
+            MENU_REPEAT_SOUND,
+            text::repeat_sound(),
+            settings.repeat_sound(),
+        ),
+    ]);
+    Entry::submenu(text::sound(), entries)
+}
+
+/// 音のメニューの項目を選んだ。`id` は `time-up:choose` など
+fn on_sound_menu(app: &AppHandle, id: &str) {
+    let Some((name, action)) = id.split_once(':') else {
+        return;
+    };
+    let Some(&(chime, _)) = CHIMES.iter().find(|(_, chime)| *chime == name) else {
+        return;
+    };
+    match action {
+        "default" => configure(app, |s| s.set_sound(chime, None)),
+        "choose" => choose_sound(app, chime),
+        "preview" => preview_sound(app, chime),
+        _ => {}
+    }
+}
+
+fn preview_sound(app: &AppHandle, chime: Chime) {
+    let file = with_inner(app, |inner| inner.settings.sound(chime).map(String::from));
+    sound::preview(app, chime, file.as_deref(), |app| {
+        show_error(app, text::sound_failed());
+    });
+}
+
+/// 音声ファイルを選んでもらって、鳴らしてみる。鳴らせないファイルなら、前の音に戻す。メインスレッドで呼ぶ
+fn choose_sound(app: &AppHandle, chime: Chime) {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(text::chime(chime))
+        .add_filter(text::audio_files(), &sound::EXTENSIONS);
+    let before = with_inner(app, |inner| inner.settings.sound(chime).map(String::from));
+    if let Some(dir) = before.as_deref().and_then(|file| Path::new(file).parent()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window(MAIN) {
+        dialog = dialog.set_parent(&window);
+    }
+    let file = dialog.pick_file();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(file) = file.await else {
+            return;
+        };
+        let file = file.path().to_string_lossy().into_owned();
+        let _ = app.clone().run_on_main_thread(move || {
+            // 選んでいる間に時間が来ていたら、その音を止めない
+            let alerting = with_inner(&app, |inner| {
+                inner.settings.set_sound(chime, Some(file.clone()));
+                inner.alert.is_some()
+            });
+            if alerting {
+                return;
+            }
+            sound::preview(&app, chime, Some(&file.clone()), move |app| {
+                with_inner(app, |inner| {
+                    if inner.settings.sound(chime) == Some(&file) {
+                        inner.settings.set_sound(chime, before);
+                    }
+                });
+                show_error(app, text::sound_failed());
+            });
+        });
+    });
+}
+
 /// 設定を変えて、動いているタイマーにも効かせる
 fn configure(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
     with_inner(app, |inner| {
@@ -876,6 +979,7 @@ fn spawn_ticker(app: AppHandle) {
             std::thread::sleep(TICK_INTERVAL);
 
             let idle = platform::idle();
+            sound::stop_when_used(&app, idle);
             let (tick, _) = update(&app, |work, now| work.tick(now, idle));
 
             if tick.finished {
@@ -915,7 +1019,12 @@ fn show_alert(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(alert) = with_inner(&app2, |inner| inner.alert) {
             overlay::close(&app2, overlay::Class::Warning);
-            sound::start(&app2);
+            let chime = match alert {
+                overlay::Alert::Time | overlay::Alert::Work => Chime::TimeUp,
+                overlay::Alert::Rest => Chime::RestOver,
+            };
+            let settings = with_inner(&app2, |inner| inner.settings.clone());
+            sound::start(&app2, chime, settings.sound(chime), settings.repeat_sound());
             overlay::show(&app2, overlay::Kind::Alert(alert));
         }
     });
@@ -1055,9 +1164,9 @@ fn export(app: &AppHandle, what: Export) {
             return;
         };
         if let Err(error) = write_csv(&app, what, file.path()) {
-            let _ = app
-                .clone()
-                .run_on_main_thread(move || show_export_error(&app, &error));
+            let _ = app.clone().run_on_main_thread(move || {
+                show_error(&app, &format!("{}\n\n{error}", text::export_failed()))
+            });
         }
     });
 }
@@ -1081,11 +1190,11 @@ fn write_csv(app: &AppHandle, what: Export, path: &Path) -> Result<(), String> {
     std::fs::write(path, csv).map_err(|e| e.to_string())
 }
 
-fn show_export_error(app: &AppHandle, error: &str) {
+fn show_error(app: &AppHandle, error: &str) {
     let mut dialog = rfd::AsyncMessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(text::app_title())
-        .set_description(format!("{}\n\n{error}", text::export_failed()));
+        .set_description(error);
     if let Some(window) = app.get_webview_window(MAIN) {
         dialog = dialog.set_parent(&window);
     }
@@ -1103,6 +1212,10 @@ fn on_menu(app: &AppHandle, id: &str) {
         if let Some(what) = Export::from_menu_id(id) {
             export(app, what);
         }
+    } else if let Some(id) = id.strip_prefix(MENU_SOUND) {
+        on_sound_menu(app, id);
+    } else if id == MENU_REPEAT_SOUND {
+        configure(app, |s| s.repeat_sound = Some(!s.repeat_sound()));
     } else if id == MENU_TOP_MOST {
         toggle_top_most(app);
     } else if id == MENU_TIMER_AT_BOTTOM {
@@ -1343,6 +1456,72 @@ mod text {
             "休憩中は Apple Music を止める"
         } else {
             "Pause Apple Music during breaks"
+        }
+    }
+
+    pub fn sound() -> &'static str {
+        if is_japanese() {
+            "音"
+        } else {
+            "Sound"
+        }
+    }
+
+    pub fn default_sound() -> &'static str {
+        if is_japanese() {
+            "最初から入っている音"
+        } else {
+            "Built-in sound"
+        }
+    }
+
+    pub fn choose_sound() -> &'static str {
+        if is_japanese() {
+            "音声ファイルを選ぶ…"
+        } else {
+            "Choose an audio file…"
+        }
+    }
+
+    pub fn preview_sound() -> &'static str {
+        if is_japanese() {
+            "試しに鳴らす"
+        } else {
+            "Preview"
+        }
+    }
+
+    pub fn repeat_sound() -> &'static str {
+        if is_japanese() {
+            "操作するまで繰り返す"
+        } else {
+            "Repeat until you use the computer"
+        }
+    }
+
+    pub fn audio_files() -> &'static str {
+        if is_japanese() {
+            "音声ファイル"
+        } else {
+            "Audio files"
+        }
+    }
+
+    pub fn sound_failed() -> &'static str {
+        if is_japanese() {
+            "この音声ファイルは鳴らせませんでした。ファイルが移動していないか、対応している形式かを確かめてください。"
+        } else {
+            "Couldn't play this audio file. Check that it hasn't been moved and that its format is supported."
+        }
+    }
+
+    pub fn chime(chime: timer_core::settings::Chime) -> &'static str {
+        use timer_core::settings::Chime;
+        match (chime, is_japanese()) {
+            (Chime::TimeUp, true) => "時間が来たとき",
+            (Chime::TimeUp, false) => "When time is up",
+            (Chime::RestOver, true) => "休憩が終わったとき",
+            (Chime::RestOver, false) => "When the break is over",
         }
     }
 

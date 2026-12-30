@@ -129,13 +129,23 @@ pub fn set_bounds(
     let _ = window.set_position(position);
 }
 
+/// アプリに入っている WAV を、いちばん大きな音量で鳴らす
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub fn play_looping(path: &Path) {
-    imp::play_looping(path);
+pub fn play_wav(data: &'static [u8], repeat: bool) {
+    imp::play_wav(data, repeat);
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub fn play_looping(_path: &Path) {}
+pub fn play_wav(_data: &'static [u8], _repeat: bool) {}
+
+/// 音声ファイルを、いちばん大きな音量で鳴らす。鳴らせなければ `failed` を呼ぶ（別のスレッドのこともある）
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn play_file(path: &Path, repeat: bool, failed: impl FnOnce() + Send + 'static) {
+    imp::play_file(path, repeat, failed);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn play_file(_path: &Path, _repeat: bool, _failed: impl FnOnce() + Send + 'static) {}
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn stop_sound() {
