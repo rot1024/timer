@@ -37,9 +37,9 @@ pub struct Settings {
     pub close_list_on_start: Option<bool>,
     /// 1 日の始まりの時刻。夜をまたいで作業しても、同じ日に数えられるように
     pub day_start_hour: u32,
-    /// 時間が来たときに鳴らすファイル。未設定なら、最初から入っている音
+    /// 時間が来たときに鳴らすファイル。未設定なら最初から入っている音で、空なら鳴らさない
     pub time_up_sound: Option<String>,
-    /// 休憩が終わったときに鳴らすファイル。未設定なら、最初から入っている音
+    /// 休憩が終わったときに鳴らすファイル。未設定なら最初から入っている音で、空なら鳴らさない
     pub rest_over_sound: Option<String>,
     /// 音を、止めるまで繰り返すか。未設定なら繰り返さない（席を外している間、鳴り続けないように）
     pub repeat_sound: Option<bool>,
@@ -52,15 +52,32 @@ pub enum Chime {
     RestOver,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    BuiltIn,
+    File(String),
+    Silent,
+}
+
 impl Settings {
-    pub fn sound(&self, chime: Chime) -> Option<&str> {
-        match chime {
-            Chime::TimeUp => self.time_up_sound.as_deref(),
-            Chime::RestOver => self.rest_over_sound.as_deref(),
+    pub fn sound(&self, chime: Chime) -> Sound {
+        let file = match chime {
+            Chime::TimeUp => &self.time_up_sound,
+            Chime::RestOver => &self.rest_over_sound,
+        };
+        match file {
+            None => Sound::BuiltIn,
+            Some(file) if file.is_empty() => Sound::Silent,
+            Some(file) => Sound::File(file.clone()),
         }
     }
 
-    pub fn set_sound(&mut self, chime: Chime, file: Option<String>) {
+    pub fn set_sound(&mut self, chime: Chime, sound: Sound) {
+        let file = match sound {
+            Sound::BuiltIn => None,
+            Sound::File(file) => Some(file),
+            Sound::Silent => Some(String::new()),
+        };
         match chime {
             Chime::TimeUp => self.time_up_sound = file,
             Chime::RestOver => self.rest_over_sound = file,
@@ -160,20 +177,22 @@ mod tests {
         let countdown = settings.countdown();
         assert_eq!(countdown.state(), TimerState::Idle);
         assert_eq!(countdown.reset_duration(), Duration::from_secs(1));
-        assert_eq!(settings.sound(Chime::TimeUp), None);
+        assert_eq!(settings.sound(Chime::TimeUp), Sound::BuiltIn);
         assert!(!settings.repeat_sound());
     }
 
     #[test]
     fn keeps_a_sound_for_each_chime() {
         let mut settings = Settings::default();
-        settings.set_sound(Chime::RestOver, Some("/a/b.mp3".into()));
+        let file = Sound::File("/a/b.mp3".into());
+        settings.set_sound(Chime::TimeUp, Sound::Silent);
+        settings.set_sound(Chime::RestOver, file.clone());
         let json = serde_json::to_string(&settings).unwrap();
         let mut settings: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(settings.sound(Chime::TimeUp), None);
-        assert_eq!(settings.sound(Chime::RestOver), Some("/a/b.mp3"));
-        settings.set_sound(Chime::RestOver, None);
-        assert_eq!(settings.sound(Chime::RestOver), None);
+        assert_eq!(settings.sound(Chime::TimeUp), Sound::Silent);
+        assert_eq!(settings.sound(Chime::RestOver), file);
+        settings.set_sound(Chime::RestOver, Sound::BuiltIn);
+        assert_eq!(settings.sound(Chime::RestOver), Sound::BuiltIn);
     }
 
     #[test]

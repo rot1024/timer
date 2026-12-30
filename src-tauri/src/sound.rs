@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
-use timer_core::settings::Chime;
+use timer_core::settings::{Chime, Sound};
 
 use crate::platform;
 
@@ -62,10 +62,10 @@ fn repeat_wav(wav: &[u8]) -> Vec<u8> {
     repeated
 }
 
-/// 鳴らす。`file` がないか鳴らせなければ、最初から入っている音にする
-pub fn start(app: &AppHandle, chime: Chime, file: Option<&str>, repeat: bool) {
-    play(app, chime, file, repeat, move |app| {
-        start(app, chime, None, repeat);
+/// 鳴らす。ファイルが鳴らせなければ、最初から入っている音にする
+pub fn start(app: &AppHandle, chime: Chime, sound: &Sound, repeat: bool) {
+    play(app, chime, sound, repeat, move |app| {
+        start(app, chime, &Sound::BuiltIn, repeat);
     });
     *alerted() = Some(Instant::now());
 }
@@ -87,10 +87,10 @@ pub fn stop_when_used(app: &AppHandle, idle: Duration) {
 pub fn preview(
     app: &AppHandle,
     chime: Chime,
-    file: Option<&str>,
+    sound: &Sound,
     failed: impl FnOnce(&AppHandle) + Send + 'static,
 ) {
-    let playing = play(app, chime, file, false, failed);
+    let playing = play(app, chime, sound, false, failed);
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(PREVIEW);
@@ -105,15 +105,19 @@ pub fn preview(
 fn play(
     app: &AppHandle,
     chime: Chime,
-    file: Option<&str>,
+    sound: &Sound,
     repeat: bool,
     failed: impl FnOnce(&AppHandle) + Send + 'static,
 ) -> u64 {
     stop();
     let playing = PLAYING.load(Ordering::Relaxed);
-    let Some(file) = file else {
-        platform::play_wav(built_in(chime), repeat);
-        return playing;
+    let file = match sound {
+        Sound::File(file) => file,
+        Sound::BuiltIn => {
+            platform::play_wav(built_in(chime), repeat);
+            return playing;
+        }
+        Sound::Silent => return playing,
     };
     let app = app.clone();
     platform::play_file(Path::new(file), repeat, move || {

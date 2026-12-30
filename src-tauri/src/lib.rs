@@ -22,7 +22,7 @@ use tauri::{
 use timer_core::countdown::{ceil_secs, Session};
 use timer_core::export;
 use timer_core::placement;
-use timer_core::settings::Chime;
+use timer_core::settings::{Chime, Sound};
 use timer_core::tracker::review::{Review, Wave};
 use timer_core::tracker::Scope;
 use timer_core::tracker::{Board, Steps, Task};
@@ -848,21 +848,24 @@ fn sound_menu(settings: &Settings) -> Entry {
         .iter()
         .map(|&(chime, name)| {
             let id = |action| format!("{MENU_SOUND}{name}:{action}");
-            let file = settings.sound(chime);
+            let sound = settings.sound(chime);
             let mut entries = vec![Entry::check(
                 id("default"),
                 text::default_sound(),
-                file.is_none(),
+                sound == Sound::BuiltIn,
             )];
-            if let Some(file) = file {
+            if let Sound::File(file) = &sound {
                 let name = Path::new(file).file_name().unwrap_or_default();
                 entries.push(Entry::check(id("keep"), name.to_string_lossy(), true));
             }
             entries.extend([
-                Entry::item(id("choose"), text::choose_sound()),
+                Entry::check(id("silent"), text::no_sound(), sound == Sound::Silent),
                 Entry::Separator,
-                Entry::item(id("preview"), text::preview_sound()),
+                Entry::item(id("choose"), text::choose_sound()),
             ]);
+            if sound != Sound::Silent {
+                entries.push(Entry::item(id("preview"), text::preview_sound()));
+            }
             Entry::submenu(text::chime(chime), entries)
         })
         .collect();
@@ -886,7 +889,12 @@ fn on_sound_menu(app: &AppHandle, id: &str) {
         return;
     };
     match action {
-        "default" => configure(app, |s| s.set_sound(chime, None)),
+        "default" => configure(app, |s| s.set_sound(chime, Sound::BuiltIn)),
+        "silent" => {
+            configure(app, |s| s.set_sound(chime, Sound::Silent));
+            // 試しに鳴らしているところだったら、止める
+            sound::stop();
+        }
         "choose" => choose_sound(app, chime),
         "preview" => preview_sound(app, chime),
         _ => {}
@@ -894,8 +902,8 @@ fn on_sound_menu(app: &AppHandle, id: &str) {
 }
 
 fn preview_sound(app: &AppHandle, chime: Chime) {
-    let file = with_inner(app, |inner| inner.settings.sound(chime).map(String::from));
-    sound::preview(app, chime, file.as_deref(), |app| {
+    let sound = with_inner(app, |inner| inner.settings.sound(chime));
+    sound::preview(app, chime, &sound, |app| {
         show_error(app, text::sound_failed());
     });
 }
@@ -905,9 +913,11 @@ fn choose_sound(app: &AppHandle, chime: Chime) {
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(text::chime(chime))
         .add_filter(text::audio_files(), &sound::EXTENSIONS);
-    let before = with_inner(app, |inner| inner.settings.sound(chime).map(String::from));
-    if let Some(dir) = before.as_deref().and_then(|file| Path::new(file).parent()) {
-        dialog = dialog.set_directory(dir);
+    let before = with_inner(app, |inner| inner.settings.sound(chime));
+    if let Sound::File(file) = &before {
+        if let Some(dir) = Path::new(file).parent() {
+            dialog = dialog.set_directory(dir);
+        }
     }
     if let Some(window) = app.get_webview_window(MAIN) {
         dialog = dialog.set_parent(&window);
@@ -918,19 +928,19 @@ fn choose_sound(app: &AppHandle, chime: Chime) {
         let Some(file) = file.await else {
             return;
         };
-        let file = file.path().to_string_lossy().into_owned();
+        let sound = Sound::File(file.path().to_string_lossy().into_owned());
         let _ = app.clone().run_on_main_thread(move || {
             // 選んでいる間に時間が来ていたら、その音を止めない
             let alerting = with_inner(&app, |inner| {
-                inner.settings.set_sound(chime, Some(file.clone()));
+                inner.settings.set_sound(chime, sound.clone());
                 inner.alert.is_some()
             });
             if alerting {
                 return;
             }
-            sound::preview(&app, chime, Some(&file.clone()), move |app| {
+            sound::preview(&app, chime, &sound.clone(), move |app| {
                 with_inner(app, |inner| {
-                    if inner.settings.sound(chime) == Some(&file) {
+                    if inner.settings.sound(chime) == sound {
                         inner.settings.set_sound(chime, before);
                     }
                 });
@@ -1024,7 +1034,12 @@ fn show_alert(app: &AppHandle) {
                 overlay::Alert::Rest => Chime::RestOver,
             };
             let settings = with_inner(&app2, |inner| inner.settings.clone());
-            sound::start(&app2, chime, settings.sound(chime), settings.repeat_sound());
+            sound::start(
+                &app2,
+                chime,
+                &settings.sound(chime),
+                settings.repeat_sound(),
+            );
             overlay::show(&app2, overlay::Kind::Alert(alert));
         }
     });
@@ -1472,6 +1487,14 @@ mod text {
             "最初から入っている音"
         } else {
             "Built-in sound"
+        }
+    }
+
+    pub fn no_sound() -> &'static str {
+        if is_japanese() {
+            "鳴らさない"
+        } else {
+            "No sound"
         }
     }
 
