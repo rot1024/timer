@@ -601,6 +601,14 @@ fn main_height(list_open: bool) -> f64 {
     MAIN_HEIGHT + if list_open { LIST_HEIGHT } else { 0.0 }
 }
 
+fn fold(settings: &Settings) -> platform::Fold {
+    platform::Fold {
+        open: settings.list_open,
+        timer_at_bottom: settings.timer_at_bottom,
+        list: LIST_HEIGHT,
+    }
+}
+
 /// TODO の一覧を開閉する
 #[tauri::command]
 fn set_list_open(app: AppHandle, open: bool) {
@@ -657,6 +665,7 @@ fn arrange(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
         PhysicalPosition::new(position.x, top),
         PhysicalSize::new(size.width, height as u32),
         LogicalSize::new(MAIN_WIDTH, main_height(after.list_open)),
+        fold(&after),
     );
 }
 
@@ -931,6 +940,7 @@ fn build_main_window(app: &AppHandle, settings: &Settings) -> tauri::Result<()> 
         }
     }
 
+    platform::keep_page_size(&window, fold(settings));
     overlay::reveal_later(&window, true);
     Ok(())
 }

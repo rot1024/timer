@@ -134,6 +134,8 @@ let tab: "steps" | "pages" | "review" = "steps";
 let review: Review | null = null;
 /** 日ごとの記録を開いているか */
 let waveOpen = false;
+/** 一覧を開くところ。まだウィンドウは広がっていない */
+let opening = false;
 let wave: Wave | null = null;
 /** 出している最後の日。null なら今日 */
 let waveEnd: string | null = null;
@@ -811,6 +813,8 @@ function renderWork() {
   workTitle.classList.toggle("stepped", step !== null);
   workTitle.title = [current?.title, stepTitle].filter(Boolean).join(" › ");
   workTitle.classList.toggle("empty", !current);
+  // 作業がないときは何も出さず、ポインタを乗せたときだけ、できることを見せる
+  workTitle.classList.toggle("hint", !current && !resting && !board.failed);
   workRelease.hidden = !current || board.failed || resting;
   // 休憩中も、作業名は同じ場所に出したままにして、時間の代わりに休憩中だと示す
   workSpent.textContent = !current ? "" : resting ? text.resting : formatSpent(current.seconds);
@@ -825,12 +829,36 @@ function renderWork() {
   }
   listToggle.setAttribute("aria-expanded", String(board.listOpen));
   label(listToggle, board.listOpen ? text.closeList : text.openList);
-  list.hidden = !board.listOpen;
+  list.hidden = !board.listOpen && !opening;
   document.body.classList.toggle("timer-at-bottom", board.timerAtBottom);
 }
 
+/** 描いたものが画面に出るまで、数コマ待つ。隠れていて描かれないときは、待ちすぎない */
+function painted(): Promise<void> {
+  return new Promise((done) => {
+    setTimeout(done, 120);
+    let frames = 4;
+    const count = () => (--frames > 0 ? requestAnimationFrame(count) : done());
+    requestAnimationFrame(count);
+  });
+}
+
+/** 開くときは、中身を描いてからウィンドウを広げる。閉じるときは、縮めてから隠す */
 async function setListOpen(open: boolean) {
-  await invoke("set_list_open", { open });
+  if (open && !board?.listOpen) {
+    opening = true;
+    list.classList.add("opening");
+    try {
+      await refresh();
+      await painted();
+      await invoke("set_list_open", { open });
+    } finally {
+      opening = false;
+      list.classList.remove("opening");
+    }
+  } else {
+    await invoke("set_list_open", { open });
+  }
   await refresh();
 }
 

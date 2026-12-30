@@ -84,6 +84,16 @@ pub fn pause_music() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn resume_music() {}
 
+/// 一覧の開閉と向き。Windows だけで使う
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct Fold {
+    pub open: bool,
+    pub timer_at_bottom: bool,
+    /// 一覧の高さ（論理ピクセル）
+    pub list: f64,
+}
+
 /// ウィンドウの位置と大きさを変える。`outer` は枠を含む大きさ、`inner` は中身の大きさで、同じものを指す。
 /// Windows では、途中の姿が見えないように 1 回で変える
 #[cfg(target_os = "windows")]
@@ -92,9 +102,19 @@ pub fn set_bounds(
     position: PhysicalPosition<i32>,
     outer: PhysicalSize<u32>,
     _inner: LogicalSize<f64>,
+    fold: Fold,
 ) {
-    imp::set_bounds(window, position, outer);
+    imp::set_bounds(window, position, outer, fold);
 }
+
+/// 一覧の開閉でちらつかないように、ページの大きさを、いつも一覧を開いたときの大きさにしておく
+#[cfg(target_os = "windows")]
+pub fn keep_page_size(window: &tauri::WebviewWindow, fold: Fold) {
+    imp::keep_page_size(window, fold);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn keep_page_size(_window: &tauri::WebviewWindow, _fold: Fold) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_bounds(
@@ -102,6 +122,7 @@ pub fn set_bounds(
     position: PhysicalPosition<i32>,
     _outer: PhysicalSize<u32>,
     inner: LogicalSize<f64>,
+    _fold: Fold,
 ) {
     // 大きさを変えたときに上端が動くことがあるので、位置はあとで決める
     let _ = window.set_size(inner);

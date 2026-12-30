@@ -77,6 +77,28 @@
   border-color: var(--accent);
 }
 
+/* 作業がない間は、ポインタを乗せるまで空けておく */
+#work-title.hint #work-text,
+#work-name::placeholder {
+  opacity: 0;
+  transition: opacity 0.18s;
+}
+
+#work-name:placeholder-shown:not(:focus) {
+  border-color: transparent;
+}
+
+.work:hover #work-title.hint #work-text,
+#work-title.hint:focus-visible #work-text,
+.work:hover #work-name::placeholder,
+#work-name:focus::placeholder {
+  opacity: 1;
+}
+
+.work:hover #work-name:placeholder-shown:not(:focus) {
+  border-color: var(--border);
+}
+
 /* 一覧の行と同じく、ポインタを乗せたときだけ出す */
 #work-release {
   opacity: 0;
@@ -307,6 +329,25 @@ body > * {
     background-color 0.3s,
     color 0.3s,
     opacity 0.2s;
+}
+
+/* 開くときは、行をまだ見せずに上へ重ねておく。
+   ウィンドウが広がってからこの class を外すと、工程との切り替えと同じ動きで並ぶ */
+.opening #rows,
+.opening #rows .row,
+.opening .fold,
+.opening #older {
+  transition: none;
+}
+
+.opening #rows .row {
+  opacity: 0;
+  transform: none !important;
+}
+
+.opening .fold,
+.opening #older {
+  opacity: 0;
 }
 
 #rows .row.entering {
@@ -1021,6 +1062,10 @@ body > * {
   text-decoration: line-through;
 }
 
+#older {
+  transition: opacity 0.2s;
+}
+
 .fold {
   display: block;
   width: 100%;
@@ -1031,6 +1076,7 @@ body > * {
   font: inherit;
   font-size: 9.5pt;
   cursor: pointer;
+  transition: opacity 0.2s;
 }
 
 .fold:hover {
@@ -1080,6 +1126,8 @@ body > * {
   #rows,
   #rows .row,
   .row .icon,
+  .fold,
+  #older,
   #work-release,
   #list-toggle svg {
     transition: none;

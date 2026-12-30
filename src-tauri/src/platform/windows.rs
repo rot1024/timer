@@ -1,3 +1,17 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, SetWindowPos, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOZORDER, WM_DESTROY, WM_SIZE,
+};
+
+use super::Fold;
+
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -54,30 +68,170 @@ pub fn stop_sound() {
     }
 }
 
+/// WebView の置き方。大きさを変えると、ページが描き直されるまでの間、後ろが透けたり、時計がずれて見えたりする。
+/// そこで、ページはいつも一覧を開いたときの大きさにしておき、閉じている間は、一覧の分をウィンドウの外に隠す
+struct Page {
+    /// WebView を入れてある子ウィンドウ
+    container: HWND,
+    resize: Box<dyn Fn(i32, i32)>,
+    size: Cell<(i32, i32)>,
+    fold: Cell<Fold>,
+    minimized: Cell<bool>,
+}
+
+thread_local! {
+    /// メインのウィンドウのもの。ウィンドウと同じ、メインスレッドだけで使う
+    static PAGE: RefCell<Option<Rc<Page>>> = const { RefCell::new(None) };
+}
+
+fn page() -> Option<Rc<Page>> {
+    PAGE.with_borrow(Clone::clone)
+}
+
+impl Page {
+    fn place(&self, window: HWND) {
+        let mut client = RECT::default();
+        // SAFETY: window と container は、いま開いている自分のウィンドウのもの
+        unsafe {
+            if GetClientRect(window, &mut client).is_err() {
+                return;
+            }
+            let fold = self.fold.get();
+            let list = (fold.list * f64::from(GetDpiForWindow(window)) / 96.0).round() as i32;
+            let hidden = if fold.open { 0 } else { list };
+            let top = if fold.timer_at_bottom { -hidden } else { 0 };
+            let size = (client.right, client.bottom + hidden);
+            let _ = SetWindowPos(
+                self.container,
+                None,
+                0,
+                top,
+                size.0,
+                size.1,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            if self.size.replace(size) != size {
+                (self.resize)(size.0, size.1);
+            }
+        }
+    }
+}
+
+const PAGE_SUBCLASS_ID: usize = 0x7469_6d72;
+
+/// ウィンドウの大きさが変わったら、wry より先に受け取って、WebView を置き直す。
+/// wry に渡すと、ページがウィンドウと同じ大きさにされてしまう
+unsafe extern "system" fn page_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let next = || unsafe { DefSubclassProc(window, message, wparam, lparam) };
+    match message {
+        WM_SIZE => {
+            let Some(page) = page() else {
+                return next();
+            };
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            // 最小化とその解除は、tao が状態を覚えるのに使う
+            if page.minimized.replace(minimized) || wparam.0 != SIZE_RESTORED as usize {
+                let result = next();
+                page.size.set((0, 0));
+                if !minimized {
+                    page.place(window);
+                }
+                return result;
+            }
+            page.place(window);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PAGE.take();
+            // SAFETY: 自分で付けたものを外す
+            let _ = unsafe { RemoveWindowSubclass(window, Some(page_proc), PAGE_SUBCLASS_ID) };
+            next()
+        }
+        _ => next(),
+    }
+}
+
+pub fn keep_page_size(window: &tauri::WebviewWindow, fold: Fold) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as usize;
+    let _ = window.with_webview(move |webview| {
+        let window = HWND(hwnd as *mut _);
+        let controller = webview.controller();
+        // tauri が使っている windows クレートとは版が違うので、型は書かずに推論させる
+        let mut container = Default::default();
+        // SAFETY: メインスレッドで、開いているウィンドウの WebView に対して呼ぶ
+        unsafe {
+            if controller.ParentWindow(&mut container).is_err() {
+                return;
+            }
+            let page = Rc::new(Page {
+                container: HWND(container.0),
+                resize: Box::new(move |width, height| {
+                    let mut bounds = Default::default();
+                    if controller.Bounds(&mut bounds).is_ok() {
+                        (bounds.left, bounds.top) = (0, 0);
+                        (bounds.right, bounds.bottom) = (width, height);
+                        let _ = controller.SetBounds(bounds);
+                    }
+                }),
+                size: Cell::default(),
+                fold: Cell::new(fold),
+                minimized: Cell::default(),
+            });
+            if SetWindowSubclass(window, Some(page_proc), PAGE_SUBCLASS_ID, 0).as_bool() {
+                PAGE.set(Some(page.clone()));
+                page.place(window);
+            }
+        }
+    });
+}
+
 pub fn set_bounds(
     window: &tauri::WebviewWindow,
     position: tauri::PhysicalPosition<i32>,
     outer: tauri::PhysicalSize<u32>,
+    fold: Fold,
 ) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
-
     let Ok(hwnd) = window.hwnd() else {
         return;
     };
-    // SAFETY: hwnd は、いま開いている自分のウィンドウのもの
-    let _ = unsafe {
-        SetWindowPos(
-            // tauri が使っている windows クレートとは版が違うので、包み直す
-            HWND(hwnd.0),
-            None,
-            position.x,
-            position.y,
-            outer.width as i32,
-            outer.height as i32,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
+    let hwnd = hwnd.0 as usize;
+    // 隠す量とウィンドウの大きさを続けて変えられるように、ウィンドウのスレッドで動かす
+    let _ = window.run_on_main_thread(move || {
+        let window = HWND(hwnd as *mut _);
+        let page = page();
+        if let Some(page) = &page {
+            page.fold.set(fold);
+        }
+        // SAFETY: hwnd は、いま開いている自分のウィンドウのもの
+        let _ = unsafe {
+            // ウィンドウと WebView は別々に動くので、画面の更新をまたぐと、ずれた姿が 1 コマ見える。
+            // 更新された直後に始めて、次の更新までに両方を終える
+            let _ = DwmFlush();
+            SetWindowPos(
+                window,
+                None,
+                position.x,
+                position.y,
+                outer.width as i32,
+                outer.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            )
+        };
+        // 大きさが変わらず、向きだけが変わったとき
+        if let Some(page) = &page {
+            page.place(window);
+        }
+    });
 }
 
 pub fn idle() -> Option<std::time::Duration> {
