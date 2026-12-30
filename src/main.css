@@ -68,7 +68,7 @@ body {
  * 位置と大きさは WinForms 版の値の半分（論理ピクセル）、文字は同じ pt にしている。
  */
 main {
-  padding: 12px;
+  padding: 12px 12px 0;
 }
 
 .display {

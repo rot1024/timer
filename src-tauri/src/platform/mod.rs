@@ -1,6 +1,9 @@
 //! OS ごとの処理。Windows と macOS 以外では何もしない。
 
 use std::path::Path;
+use std::time::Duration;
+
+use tauri::{LogicalSize, PhysicalPosition, PhysicalSize};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -34,6 +37,42 @@ pub fn raise_above_fullscreen(window: &tauri::WebviewWindow) -> Result<(), Strin
 #[cfg(not(target_os = "macos"))]
 pub fn raise_above_fullscreen(_window: &tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
+}
+
+/// 最後にキーボードやマウス、ペンを操作してからの時間。ほかのアプリでの操作も含む。
+/// わからないときは、操作し続けていることにする（勝手に止めないように）
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn idle() -> Duration {
+    imp::idle().unwrap_or_default()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn idle() -> Duration {
+    Duration::ZERO
+}
+
+/// ウィンドウの位置と大きさを変える。`outer` は枠を含む大きさ、`inner` は中身の大きさで、同じものを指す。
+/// Windows では、途中の姿が見えないように 1 回で変える
+#[cfg(target_os = "windows")]
+pub fn set_bounds(
+    window: &tauri::WebviewWindow,
+    position: PhysicalPosition<i32>,
+    outer: PhysicalSize<u32>,
+    _inner: LogicalSize<f64>,
+) {
+    imp::set_bounds(window, position, outer);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_bounds(
+    window: &tauri::WebviewWindow,
+    position: PhysicalPosition<i32>,
+    _outer: PhysicalSize<u32>,
+    inner: LogicalSize<f64>,
+) {
+    // 大きさを変えたときに上端が動くことがあるので、位置はあとで決める
+    let _ = window.set_size(inner);
+    let _ = window.set_position(position);
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]

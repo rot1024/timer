@@ -6,6 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <title>Timer</title>
     <link rel="stylesheet" href="./main.css" />
+    <link rel="stylesheet" href="./list.css" />
     <script type="module" src="./main.ts"></script>
   </head>
   <body>
@@ -18,5 +19,30 @@
         <button id="reset" class="secondary" type="button"></button>
       </div>
     </main>
+    <div class="work">
+      <button id="work-title" type="button"><span id="work-text"></span></button>
+      <input id="work-name" type="text" maxlength="200" spellcheck="false" autocomplete="off" hidden />
+      <button id="work-release" class="icon" type="button" aria-haspopup="menu" hidden></button>
+      <span id="work-spent"></span>
+      <button id="list-toggle" class="icon" type="button" aria-expanded="false" aria-controls="list"></button>
+      <div id="away" hidden>
+        <span id="away-text" role="status"></span>
+        <button id="away-include" type="button"></button>
+        <button id="away-close" class="icon" type="button"></button>
+      </div>
+    </div>
+    <section id="list" hidden>
+      <input id="new-task" type="text" maxlength="200" spellcheck="false" autocomplete="off" />
+      <div id="scroll">
+        <div id="rows"></div>
+        <button id="older-toggle" class="fold" type="button" aria-controls="older" hidden></button>
+        <div id="older" hidden></div>
+        <button id="older-more" class="fold" type="button" hidden></button>
+      </div>
+      <div id="notice" hidden>
+        <span id="notice-text" role="status"></span>
+        <button id="undo" type="button"></button>
+      </div>
+    </section>
   </body>
 </html>

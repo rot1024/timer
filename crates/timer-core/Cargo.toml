@@ -1,6 +1,6 @@
 [package]
 name = "timer-core"
-description = "The countdown and saved state of Timer, with no UI or OS dependencies."
+description = "The countdown, to-dos, time records and saved state of Timer, with no UI or OS dependencies."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 
 [dev-dependencies]

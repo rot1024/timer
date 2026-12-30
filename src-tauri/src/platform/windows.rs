@@ -53,3 +53,48 @@ pub fn stop_sound() {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
     }
 }
+
+pub fn set_bounds(
+    window: &tauri::WebviewWindow,
+    position: tauri::PhysicalPosition<i32>,
+    outer: tauri::PhysicalSize<u32>,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // SAFETY: hwnd は、いま開いている自分のウィンドウのもの
+    let _ = unsafe {
+        SetWindowPos(
+            // tauri が使っている windows クレートとは版が違うので、包み直す
+            HWND(hwnd.0),
+            None,
+            position.x,
+            position.y,
+            outer.width as i32,
+            outer.height as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+pub fn idle() -> Option<std::time::Duration> {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: info は正しい大きさを入れた、書き込める領域
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return None;
+    }
+    // どちらも起動してからのミリ秒で、約 50 日で 0 に戻る
+    let millis = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
+    // 読んでいる間に操作されると、わずかに負になる
+    let millis = if millis > u32::MAX / 2 { 0 } else { millis };
+    Some(std::time::Duration::from_millis(millis.into()))
+}

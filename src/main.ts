@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { lang, text } from "./i18n";
+import { setRunning, startList, taskAt } from "./list";
 import { adjustTime, formatTime, parseTime } from "./time";
 
 type Snapshot = {
@@ -27,6 +28,7 @@ reset.textContent = text.reset;
 
 function render(snapshot: Snapshot) {
   current = snapshot;
+  setRunning(snapshot.state === "running");
   remain.textContent = formatTime(snapshot.remaining);
   remain.classList.toggle("editable", snapshot.canEdit);
   progress.style.width = `${snapshot.progress * 100}%`;
@@ -89,11 +91,11 @@ edit.addEventListener("keydown", (event) => {
 toggle.addEventListener("click", async () => render(await invoke<Snapshot>("toggle")));
 reset.addEventListener("click", async () => render(await invoke<Snapshot>("reset")));
 
-// WebView の右クリックメニューの代わりに、「常に最前面」のメニューを出す
+// WebView の右クリックメニューの代わりに、「常に最前面」のメニューを出す。TODO の上では「削除」も出る
 document.addEventListener("contextmenu", (event) => {
-  if (event.target === edit) return;
+  if (event.target instanceof HTMLInputElement) return;
   event.preventDefault();
-  void invoke("show_menu");
+  void invoke("show_menu", { task: taskAt(event.target) });
 });
 
 // Windows のアクセントカラーはアプリから読む。設定を変えたあとに戻ってきたら読み直す
@@ -106,6 +108,7 @@ window.addEventListener("focus", () => void applyAccent());
 await listen<Snapshot>("timer", (event) => render(event.payload));
 await applyAccent();
 render(await invoke<Snapshot>("snapshot"));
+await startList();
 
 // 描き終わってから、ウィンドウを出してもらう
 requestAnimationFrame(() => void invoke("page_ready"));

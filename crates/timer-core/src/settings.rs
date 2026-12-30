@@ -6,6 +6,8 @@ use crate::countdown::{ceil_secs, Countdown, TimerState};
 
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(60 * 60);
 
+const DEFAULT_IDLE_MINUTES: u64 = 5;
+
 /// `settings.json` の中身。項目名は WinForms 版（System.Text.Json の既定の PascalCase）と同じにしてあるので、
 /// 前の版の設定ファイルをそのまま読める。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,9 +19,24 @@ pub struct Settings {
     pub top_most: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
+    /// TODO の一覧を開いているか
+    pub list_open: bool,
+    /// 時計を一覧の下に置き、一覧を上に開くか
+    pub timer_at_bottom: bool,
+    /// 作業中に無操作がこの分だけ続いたら、離席とみなして止める。0 なら止めない。未設定なら既定の長さ
+    pub idle_minutes: Option<u64>,
 }
 
 impl Settings {
+    pub fn idle_minutes(&self) -> u64 {
+        self.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES)
+    }
+
+    pub fn idle_limit(&self) -> Option<Duration> {
+        let minutes = self.idle_minutes();
+        (minutes > 0).then(|| Duration::from_secs(minutes * 60))
+    }
+
     /// 保存しておいた状態からカウントダウンを作る。動いていた場合は一時停止の状態にする
     pub fn countdown(&self) -> Countdown {
         let reset = Duration::from_secs(self.reset_duration_seconds.max(1));

@@ -5,13 +5,21 @@
 use std::path::PathBuf;
 
 use tauri::{AppHandle, Manager};
-use timer_core::Settings;
+use timer_core::{Settings, Tracker};
+
+fn dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok()
+}
 
 fn path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|dir| dir.join("settings.json"))
+    dir(app).map(|dir| dir.join("settings.json"))
+}
+
+/// TODO と時間の記録。設定と同じフォルダの `timer.db`
+pub fn open_tracker(app: &AppHandle) -> Option<Tracker> {
+    let dir = dir(app)?;
+    let _ = std::fs::create_dir_all(&dir);
+    Tracker::open(&dir.join("timer.db")).ok()
 }
 
 pub fn load(app: &AppHandle) -> Option<Settings> {

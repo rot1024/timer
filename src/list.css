@@ -1,0 +1,413 @@
+/* 作業名の行と、TODO の一覧。色を付けるのは一覧だけで、時計のまわりは OS に合わせた配色のままにする */
+
+.work {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 42px;
+  padding: 0 8px 0 12px;
+  gap: 6px;
+  font-size: 10pt;
+}
+
+#work-title,
+#work-name {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--fore);
+  font: inherit;
+  text-align: left;
+}
+
+/* 2 行まで見せる。それより長いものは、ポインタを乗せると全部出る */
+#work-title {
+  height: auto;
+}
+
+#work-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  /* 詰めすぎると、隠した 3 行目の頭がのぞく */
+  font-size: 9.5pt;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+
+#work-title.empty,
+#work-spent,
+.work input::placeholder {
+  color: color-mix(in srgb, var(--fore), var(--back) 32%);
+}
+
+#work-title.failed {
+  color: light-dark(#a32d2d, #ff9c9c);
+}
+
+#work-name {
+  outline: none;
+  border-bottom: 1px solid var(--border);
+}
+
+#work-name:focus {
+  border-color: var(--accent);
+}
+
+/* 一覧の行と同じく、ポインタを乗せたときだけ出す */
+#work-release {
+  opacity: 0;
+  transition: opacity 0.18s;
+}
+
+.work:hover #work-release,
+#work-release:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  #work-release {
+    opacity: 0.6;
+  }
+}
+
+/* 離席から戻ったあと、しばらくの間だけ、作業名の代わりに出す */
+#away {
+  position: absolute;
+  inset: 0 45px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 14px;
+  background: var(--back);
+  font-size: 9.5pt;
+}
+
+#away-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 17px;
+}
+
+#away-include {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--secondary-border);
+  border-radius: 4px;
+  background: var(--secondary);
+  color: var(--fore);
+  font: inherit;
+  cursor: pointer;
+}
+
+#away-include:hover {
+  background: var(--secondary-hover);
+}
+
+#work-spent {
+  font-variant-numeric: tabular-nums;
+}
+
+input {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.icon svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon:hover {
+  background: color-mix(in srgb, currentColor, transparent 84%);
+}
+
+.icon:active {
+  background: color-mix(in srgb, currentColor, transparent 74%);
+}
+
+#list-toggle svg {
+  transition: transform 0.25s;
+}
+
+#list-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.timer-at-bottom #list-toggle svg {
+  transform: rotate(180deg);
+}
+
+.timer-at-bottom #list-toggle[aria-expanded="true"] svg {
+  transform: none;
+}
+
+/* 時計を下に置くときは、下にそろえる。開閉でウィンドウが上に伸び縮みしても、時計が動かないように */
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+body > * {
+  flex: none;
+}
+
+.timer-at-bottom {
+  justify-content: flex-end;
+}
+
+/* 上から、一覧、作業名、時計の順になる */
+.timer-at-bottom #list {
+  order: -2;
+}
+
+.timer-at-bottom .work {
+  order: -1;
+}
+
+.timer-at-bottom main {
+  padding: 0 12px 12px;
+}
+
+/* 一覧 */
+
+#list {
+  position: relative;
+  height: 400px;
+  display: flex;
+  flex-direction: column;
+}
+
+#new-task {
+  flex: none;
+  height: 48px;
+  /* 行の作業名と、左をそろえる */
+  padding: 0 20px 0 46px;
+  border: 0;
+  outline: none;
+  background: var(--surface);
+  color: var(--fore);
+  font: inherit;
+  font-size: 11pt;
+}
+
+#new-task::placeholder {
+  color: color-mix(in srgb, var(--fore), var(--surface) 36%);
+}
+
+#new-task:focus {
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+#scroll {
+  flex: 1;
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+
+#rows {
+  position: relative;
+  transition: height 0.3s ease;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 12pt;
+  /* 行の高さに端数が出ると、行のつなぎ目に隙間が見える */
+  line-height: 22px;
+  /* 指でもペンでも、つかんだら動かせるようにする。指のスクロールは list.ts でする */
+  touch-action: none;
+}
+
+#rows .row {
+  position: absolute;
+  inset: 0 0 auto;
+  min-height: 56px;
+  /* 少し行きすぎてから、収まる */
+  transition:
+    transform 0.38s cubic-bezier(0.22, 1.25, 0.36, 1),
+    background-color 0.3s,
+    color 0.3s,
+    opacity 0.2s;
+}
+
+#rows .row.entering {
+  opacity: 0;
+}
+
+#rows .row.lifted {
+  z-index: 2;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 35%);
+}
+
+#rows .row.dragging {
+  cursor: grabbing;
+  /* つかんでいる間は、ポインタに遅れずに付いてくる */
+  transition:
+    background-color 0.3s,
+    color 0.3s;
+}
+
+.row .title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.row input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid currentColor;
+  outline: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.row .spent {
+  font-size: 9pt;
+  font-variant-numeric: tabular-nums;
+}
+
+.row:focus-visible,
+.row .icon:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+
+/* ボタンは、ポインタを乗せたときだけ、そっと出す */
+.row .icon {
+  opacity: 0;
+  transform: scale(0.8);
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+
+.row:hover .icon,
+.row:focus-within .icon,
+.row.current .start {
+  opacity: 1;
+  transform: none;
+}
+
+/* 並べ替えている間は、通りすぎた行のボタンを出さない */
+#rows.sorting .row:not(.current) .icon {
+  opacity: 0;
+}
+
+@media (hover: none) {
+  .row .icon {
+    opacity: 0.6;
+    transform: none;
+  }
+}
+
+#rows .row.done,
+#older .row {
+  min-height: 40px;
+  padding-block: 4px;
+  line-height: 19px;
+  font-size: 10.5pt;
+  background: var(--back);
+  color: color-mix(in srgb, var(--fore), var(--back) 36%);
+}
+
+.row.done .title {
+  text-decoration: line-through;
+}
+
+.fold {
+  display: block;
+  width: 100%;
+  height: 44px;
+  border: 0;
+  background: none;
+  color: color-mix(in srgb, var(--fore), var(--back) 32%);
+  font: inherit;
+  font-size: 9.5pt;
+  cursor: pointer;
+}
+
+.fold:hover {
+  color: var(--fore);
+}
+
+.fold:focus-visible {
+  outline-offset: -4px;
+}
+
+#older h2 {
+  margin: 0;
+  padding: 12px 20px 4px;
+  color: color-mix(in srgb, var(--fore), var(--back) 32%);
+  font-size: 9pt;
+  font-weight: 600;
+}
+
+#notice {
+  position: absolute;
+  inset: auto 10px 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 38px;
+  padding: 0 6px 0 14px;
+  border-radius: 6px;
+  background: var(--fore);
+  color: var(--back);
+  font-size: 10pt;
+}
+
+#notice button {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #rows,
+  #rows .row,
+  .row .icon,
+  #work-release,
+  #list-toggle svg {
+    transition: none;
+  }
+}

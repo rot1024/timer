@@ -65,3 +65,17 @@ pub fn stop_sound() {
         let _: Bool = msg_send![&sound, stop];
     }
 }
+
+pub fn idle() -> Option<std::time::Duration> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+    const ANY_INPUT_EVENT: u32 = u32::MAX;
+
+    // SAFETY: 引数は値だけで、どのスレッドからでも呼べる
+    let seconds =
+        unsafe { CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION_STATE, ANY_INPUT_EVENT) };
+    std::time::Duration::try_from_secs_f64(seconds).ok()
+}
