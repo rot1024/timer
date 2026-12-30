@@ -39,7 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # arm64 の macOS は混んでいて、15 分待っても借りられずに落ちることが続いたので、Intel を使う
+        os: [windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
