@@ -586,7 +586,11 @@ impl Tracker {
             .filter(|p| p.day >= from && p.day < book.today)
             .map(|p| p.millis)
             .sum();
-        Ok((days > 0 && worked > 0).then(|| worked / days / 1000))
+        Ok(if days > 0 && worked > 0 {
+            Some(worked / days / 1000)
+        } else {
+            None
+        })
     }
 
     fn book(&self, zone: Zone, hour: u32, now: SystemTime) -> Result<Book> {
