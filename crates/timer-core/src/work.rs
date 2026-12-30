@@ -1078,6 +1078,7 @@ mod tests {
         run(&mut w, 0, 10);
         w.set_step_done(s[1], true, at(10));
         assert_eq!(w.session.countdown.state(), TimerState::Paused);
+        assert_eq!(board(&w).current.unwrap().steps, [false, true, false]);
         assert_eq!(step(&w).unwrap(), "z"); // 前に残っていても、まず後ろへ
         run(&mut w, 10, 20);
         w.toggle(at(20));
@@ -1086,7 +1087,7 @@ mod tests {
         assert_eq!(step(&w).unwrap(), "x");
         w.set_step_done(s[0], true, at(25));
         assert_eq!(step(&w), None);
-        assert!(board(&w).current.unwrap().stepped);
+        assert_eq!(board(&w).current.unwrap().steps, [true; 3]);
         w.toggle(at(30)); // 全部終わったあとは、工程を決めない時間になる
         run(&mut w, 30, 37);
         w.toggle(at(37));
@@ -1406,7 +1407,11 @@ mod tests {
         assert_eq!(records[0].started, "1970-01-12 13:46:40");
         assert_eq!(records[0].ended, "1970-01-12 13:56:41");
         assert_eq!(
-            w.tracker().unwrap().records(0).unwrap().len(),
+            w.tracker()
+                .unwrap()
+                .records(crate::tracker::Scope::All, 0)
+                .unwrap()
+                .len(),
             records.len()
         );
     }

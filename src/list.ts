@@ -19,8 +19,8 @@ type Step = Item & { perPage: boolean };
 type Task = Item & {
   /** 続きからやる工程の名前。全部終わっていたら null */
   step: string | null;
-  /** 工程が付いているか */
-  stepped: boolean;
+  /** 並び順に、それぞれの工程が終わっているか。工程がなければ空 */
+  steps: boolean[];
 };
 type Template = { id: number; title: string; steps: string[] };
 type Steps = {
@@ -200,7 +200,7 @@ function setItems(next: Item[]) {
 }
 
 /** 工程が付いた TODO か */
-const isStepped = (item: Item): item is Task => "stepped" in item && item.stepped === true;
+const isStepped = (item: Item): item is Task => "steps" in item && (item as Task).steps.length > 0;
 
 // ---- 一覧の行 ----
 
@@ -248,6 +248,15 @@ function createRow(task: Item): Row {
   return row;
 }
 
+/** 工程の数だけ区切った線。終わった工程を塗る */
+function stepBar(done: boolean[]) {
+  const bar = span("step-bar");
+  bar.setAttribute("role", "img");
+  bar.setAttribute("aria-label", text.stepsDone(done.filter(Boolean).length, done.length));
+  bar.append(...done.map((finished) => span(finished ? "finished" : "")));
+  return bar;
+}
+
 function layout() {
   if (!board) return;
   const active = items();
@@ -274,7 +283,7 @@ function layout() {
     if (isStepped(task)) {
       const step = span("step");
       step.textContent = `${task.step ?? text.allStepsDone} ›`;
-      row.title.append(step);
+      row.title.append(stepBar(task.steps), step);
     }
     const pages = steps?.pages;
     if (pages && task.doneAt === null) {
@@ -282,6 +291,13 @@ function layout() {
       const done = steps!.cells.filter((c) => c.step === task.id && c.done && c.page <= pages);
       const progress = span("step");
       progress.textContent = perPage ? text.pagesDone(done.length, pages) : text.wholeStep;
+      if (perPage) {
+        const bar = span("step-bar page-bar");
+        const filled = span("finished");
+        filled.style.width = `${(done.length / pages) * 100}%`;
+        bar.append(filled);
+        row.title.append(bar);
+      }
       row.title.append(progress);
     }
     row.spent.textContent = formatSpent(task.seconds);
@@ -533,6 +549,7 @@ async function openSteps(task: number | null) {
 }
 
 function renderSteps() {
+  renderProgress();
   $("steps-head").hidden = !steps;
   $("steps-foot").hidden = !steps;
   rowsEl.classList.toggle("steps", steps !== null);
@@ -540,7 +557,7 @@ function renderSteps() {
   newTask.placeholder = placeholder;
   newTask.setAttribute("aria-label", placeholder);
   const finished = !!steps?.task.doneAt;
-  $("steps-tabs").hidden = finished || (!steps?.steps.length && pageCountEdit.hidden);
+  $("steps-tabs").hidden = !finished && !steps?.steps.length && pageCountEdit.hidden;
   const showPages = tab === "pages" && !!steps?.pages;
   const showReview = tab === "review" && !!review;
   list.classList.toggle("pages-open", showPages || showReview);
@@ -565,8 +582,9 @@ function renderSteps() {
   $("tab-steps").setAttribute("aria-pressed", String(!showPages && !showReview));
   $("tab-review").setAttribute("aria-pressed", String(showReview));
   $("tab-pages").setAttribute("aria-pressed", String(showPages));
-  $("tab-pages").hidden = !pages;
-  pageCount.hidden = !pages || !pageCountEdit.hidden;
+  $("tab-steps").hidden = finished;
+  $("tab-pages").hidden = finished || !pages;
+  pageCount.hidden = finished || !pages || !pageCountEdit.hidden;
   pageCount.textContent = text.pageTotal(pages ?? 0);
   $("use-pages").hidden = all.length === 0 || pages !== null || !pageCountEdit.hidden;
   stepsTitle.textContent = task.title;
@@ -607,6 +625,30 @@ function renderSteps() {
   );
   saveTemplate.hidden = empty || !templateName.hidden;
   if (empty) templateName.hidden = true;
+}
+
+/** 工程ごとに区切った線。番号ごとの工程は、終わった数だけ塗る */
+function renderProgress() {
+  const bar = $("steps-progress");
+  const all = steps?.steps ?? [];
+  bar.hidden = all.length === 0 || !!steps?.task.doneAt;
+  if (!steps || bar.hidden) return;
+  const { pages, cells } = steps;
+  bar.replaceChildren(
+    ...all.map((step) => {
+      const done = cells.filter((c) => c.step === step.id && c.done && c.page <= (pages ?? 0));
+      const part = step.perPage && pages ? done.length / pages : 0;
+      const el = span("");
+      const filled = span("");
+      filled.style.width = `${(step.doneAt !== null ? 1 : part) * 100}%`;
+      el.style.color = stepColor(all, step.id)[0];
+      el.title = step.title;
+      el.append(filled);
+      return el;
+    }),
+  );
+  const finished = all.filter((step) => step.doneAt !== null).length;
+  bar.setAttribute("aria-label", text.stepsDone(finished, all.length));
 }
 
 function pageTable({ steps: all, pages, cells }: Steps) {
@@ -659,6 +701,9 @@ async function showTab(next: typeof tab) {
 $("tab-steps").addEventListener("click", () => void showTab("steps"));
 $("tab-pages").addEventListener("click", () => void showTab("pages"));
 $("tab-review").addEventListener("click", () => void showTab("review"));
+$("export").addEventListener("click", () => {
+  if (steps) void invoke("show_export_menu", { task: steps.task.id });
+});
 
 function endTemplateName(apply: boolean) {
   if (templateName.hidden) return;
@@ -794,7 +839,7 @@ workRelease.addEventListener("click", () => void invoke("show_release_menu"));
 $("away-include").addEventListener("click", () => void invoke("answer_away", { include: true }));
 $("away-close").addEventListener("click", () => void invoke("answer_away", { include: false }));
 workTitle.addEventListener("click", () => {
-  if (board?.current?.stepped) opened = board.current.id;
+  if (board?.current?.steps.length) opened = board.current.id;
   waveOpen = false;
   void setListOpen(true);
 });
@@ -907,6 +952,7 @@ export async function startList() {
   startPages();
   startReview();
   $("tab-review").textContent = text.review;
+  label($("export"), text.export);
   $("wave-title").textContent = text.wave;
   setIcon($("wave-back"), "back");
   label($("wave-back"), text.back);

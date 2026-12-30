@@ -339,6 +339,71 @@ body > * {
   line-height: 16px;
 }
 
+/* 工程の数だけ区切った線。工程が付いていることと、進み具合を見せる */
+.row .step-bar {
+  display: flex;
+  gap: 2px;
+  margin: 3px 0 2px;
+}
+
+.row .step-bar span {
+  flex: 1;
+  max-width: 18px;
+  height: 4px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+.row .step-bar .finished {
+  opacity: 1;
+}
+
+/* 番号ごとの工程の、終わった割合 */
+.row .page-bar {
+  position: relative;
+  height: 4px;
+  max-width: 120px;
+}
+
+.row .page-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+.row .page-bar .finished {
+  flex: none;
+  max-width: none;
+}
+
+/* 工程の画面の、全体の進み具合 */
+#steps-progress {
+  flex: none;
+  display: flex;
+  gap: 2px;
+  height: 5px;
+  background: var(--back);
+}
+
+#steps-progress[hidden] {
+  display: none;
+}
+
+#steps-progress > span {
+  flex: 1;
+  background: color-mix(in srgb, currentColor 30%, var(--back));
+}
+
+#steps-progress > span > span {
+  display: block;
+  height: 100%;
+  background: currentColor;
+}
+
 /* 工程の画面 */
 
 #steps-tabs {
@@ -373,11 +438,16 @@ body > * {
   font-weight: 600;
 }
 
-#steps-tabs #page-count {
+#steps-tabs :is(#page-count, #export) {
   margin-left: auto;
   padding: 0 4px;
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+/* 右端に寄せるのは、並んでいるうちの最初だけ */
+#steps-tabs :is(#page-count, #page-count-edit):not([hidden]) ~ #export {
+  margin-left: 4px;
 }
 
 #page-count-edit {
@@ -395,7 +465,7 @@ body > * {
 }
 
 /* 振り返り */
-.wave-open > :is(#steps-head, #steps-tabs, #new-task, #page-bar),
+.wave-open > :is(#steps-head, #steps-progress, #steps-tabs, #new-task, #page-bar),
 .wave-open #scroll > :not(#wave) {
   display: none;
 }

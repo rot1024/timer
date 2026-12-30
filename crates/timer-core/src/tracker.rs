@@ -150,7 +150,10 @@ const TASK_COLUMNS: &str = "id, title, done_at, (
   SELECT COALESCE(SUM(ended_at - started_at), 0) FROM entries WHERE task_id = tasks.id
 ), (
   SELECT title FROM steps WHERE id = (SELECT id FROM next_steps WHERE task_id = tasks.id)
-), EXISTS (SELECT 1 FROM steps WHERE task_id = tasks.id AND deleted_at IS NULL)";
+), (
+  SELECT GROUP_CONCAT(done_at IS NOT NULL, '' ORDER BY position, id) FROM steps
+  WHERE task_id = tasks.id AND deleted_at IS NULL
+)";
 
 /// 記録中の区間は、まだ書き込んでいない分も `until` に入れる。?1 と ?2 は [`Tracker::open_span`]
 const SPANS: &str = "spans AS (
@@ -180,8 +183,8 @@ pub struct Task {
     pub seconds: i64,
     /// 続きからやる工程の名前。全部終わっていたら None
     pub step: Option<String>,
-    /// 工程が付いているか
-    pub stepped: bool,
+    /// 並び順に、それぞれの工程が終わっているか。工程がなければ空
+    pub steps: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -242,6 +245,24 @@ pub struct Board {
     pub unnamed: bool,
 }
 
+/// 書き出す範囲
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Task(i64),
+    Step(i64),
+}
+
+impl Scope {
+    fn ids(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::All => (None, None),
+            Self::Task(id) => (Some(id), None),
+            Self::Step(id) => (None, Some(id)),
+        }
+    }
+}
+
 /// 書き出す 1 つの区間。時刻は、この PC の時間帯の `YYYY-MM-DD HH:MM:SS`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -290,7 +311,9 @@ fn read_task(row: &Row) -> Result<Task> {
         done_at: row.get(2)?,
         seconds: row.get::<_, i64>(3)? / 1000,
         step: row.get(4)?,
-        stepped: row.get(5)?,
+        steps: row
+            .get::<_, Option<String>>(5)?
+            .map_or_else(Vec::new, |flags| flags.chars().map(|c| c == '1').collect()),
     })
 }
 
@@ -1078,8 +1101,21 @@ impl Tracker {
 
     /// 全部の区間を、古い順に。削除した TODO や工程の時間も入る
     /// 日付は、`hour` 時を 1 日の始まりとして数える
-    pub fn records(&self, hour: u32) -> Result<Vec<Record>> {
-        self.records_in(review::LOCAL, hour)
+    pub fn records(&self, scope: Scope, hour: u32) -> Result<Vec<Record>> {
+        self.records_in(review::LOCAL, scope, hour)
+    }
+
+    /// 範囲の名前。TODO、工程の順
+    pub fn scope_names(&self, scope: Scope) -> Result<Vec<String>> {
+        let (task, step) = scope.ids();
+        self.conn
+            .prepare(
+                "SELECT title FROM tasks
+                 WHERE id = COALESCE(?1, (SELECT task_id FROM steps WHERE id = ?2))
+                 UNION ALL SELECT title FROM steps WHERE id = ?2",
+            )?
+            .query_map([task, step], |row| row.get(0))?
+            .collect()
     }
 
     /// 記録中の区間の id と、記録した最後の時刻
@@ -1088,7 +1124,8 @@ impl Tracker {
         (open.map(|e| e.id), open.map(|e| millis(e.last_seen)))
     }
 
-    fn records_in(&self, zone: Zone, hour: u32) -> Result<Vec<Record>> {
+    fn records_in(&self, zone: Zone, scope: Scope, hour: u32) -> Result<Vec<Record>> {
+        let (task, step) = scope.ids();
         let open = self.open_span();
         let mut statement = self.conn.prepare(&format!(
             "WITH {SPANS}
@@ -1099,11 +1136,19 @@ impl Tracker {
              FROM spans
              LEFT JOIN tasks ON tasks.id = spans.task_id
              LEFT JOIN steps ON steps.id = spans.step_id
-             WHERE until > started_at
+             WHERE until > started_at AND (?5 IS NULL OR spans.task_id = ?5)
+               AND (?6 IS NULL OR spans.step_id = ?6)
              ORDER BY started_at, spans.id"
         ))?;
         let rows = statement.query_map(
-            params![open.0, open.1, zone.to_local, format!("-{hour} hours")],
+            params![
+                open.0,
+                open.1,
+                zone.to_local,
+                format!("-{hour} hours"),
+                task,
+                step
+            ],
             |row| {
                 Ok(Record {
                     date: row.get(0)?,
@@ -1123,7 +1168,7 @@ impl Tracker {
 
     #[cfg(test)]
     pub(crate) fn utc_records(&self) -> Vec<Record> {
-        self.records_in(review::UTC, 0).unwrap()
+        self.records_in(review::UTC, Scope::All, 0).unwrap()
     }
 
     #[cfg(test)]

@@ -23,6 +23,7 @@ use timer_core::countdown::{ceil_secs, Session};
 use timer_core::export;
 use timer_core::placement;
 use timer_core::tracker::review::{Review, Wave};
+use timer_core::tracker::Scope;
 use timer_core::tracker::{Board, Steps, Task};
 use timer_core::{Countdown, Settings, TimerState, Work};
 
@@ -44,8 +45,8 @@ const MENU_IDLE: &str = "idle:";
 /// 無操作で止めるまでの分。0 は止めない
 const IDLE_CHOICES: [u64; 6] = [0, 3, 5, 10, 15, 30];
 const MENU_WAVE: &str = "wave";
-const MENU_EXPORT_RECORDS: &str = "export-records";
-const MENU_EXPORT_SUMMARY: &str = "export-summary";
+/// CSV に書き出す。後ろに [`Export::menu_id`] の形で、種類と範囲が付く
+const MENU_EXPORT: &str = "export:";
 /// 後ろに時刻が付く
 const MENU_DAY_START: &str = "day-start:";
 /// 1 日の始まりの時刻
@@ -660,7 +661,7 @@ fn arrange(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
 }
 
 /// 右クリックのメニュー。WinForms 版ではタイトルバーのメニューにあった「常に最前面」。
-/// TODO の上では「工程」と「削除」、工程の上では「削除」も出す
+/// TODO や工程の上では、その行のメニューにする
 #[tauri::command]
 fn show_menu(
     app: AppHandle,
@@ -686,6 +687,8 @@ fn task_menu(app: &AppHandle, id: i64) -> Vec<Entry> {
     };
     vec![
         Entry::item(format!("{MENU_STEPS}{id}"), open),
+        Entry::submenu(text::export(), export_menu(Scope::Task(id))),
+        Entry::Separator,
         Entry::item(format!("{MENU_DELETE_TASK}{id}"), text::delete_task()),
     ]
 }
@@ -701,11 +704,26 @@ fn step_menu(app: &AppHandle, id: i64) -> Vec<Entry> {
             per_page,
         ));
     }
-    entries.push(Entry::item(
-        format!("{MENU_DELETE_STEP}{id}"),
-        text::delete_task(),
-    ));
+    entries.extend([
+        Entry::submenu(text::export(), export_menu(Scope::Step(id))),
+        Entry::Separator,
+        Entry::item(format!("{MENU_DELETE_STEP}{id}"), text::delete_task()),
+    ]);
     entries
+}
+
+fn export_menu(scope: Scope) -> Vec<Entry> {
+    let item = |kind, text| Entry::item(Export { kind, scope }.menu_id(), text);
+    vec![
+        item(ExportKind::Records, text::export_records()),
+        item(ExportKind::Summary, text::export_summary()),
+    ]
+}
+
+/// 工程の画面のボタンから、その TODO を書き出すときのメニュー
+#[tauri::command]
+fn show_export_menu(app: AppHandle, window: tauri::Window, task: i64) -> tauri::Result<()> {
+    menu::popup(&app, &window, export_menu(Scope::Task(task)))
 }
 
 fn settings_menu(app: &AppHandle) -> Vec<Entry> {
@@ -744,13 +762,7 @@ fn settings_menu(app: &AppHandle) -> Vec<Entry> {
     if with_inner(app, |inner| inner.work.tracker().is_some()) {
         entries.push(Entry::Separator);
         entries.push(Entry::item(MENU_WAVE, text::wave()));
-        entries.push(Entry::submenu(
-            text::export(),
-            vec![
-                Entry::item(MENU_EXPORT_RECORDS, text::export_records()),
-                Entry::item(MENU_EXPORT_SUMMARY, text::export_summary()),
-            ],
-        ));
+        entries.push(Entry::submenu(text::export(), export_menu(Scope::All)));
     }
     entries
 }
@@ -945,27 +957,83 @@ fn is_on_screen(app: &AppHandle, position: PhysicalPosition<i32>) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Export {
+enum ExportKind {
     /// 1 つの区間を 1 行に
     Records,
     /// 1 つの工程を 1 行に
     Summary,
 }
 
-/// 保存する場所を選んでもらって、CSV に書き出す。メインスレッドで呼ぶ（macOS では、そこでしか画面を作れない）
-fn export(app: &AppHandle, kind: Export) {
-    let today = with_inner(app, |inner| {
-        let hour = inner.settings.day_start_hour();
-        inner.work.tracker()?.today(hour, SystemTime::now()).ok()
-    });
-    let name = match kind {
-        Export::Records => "timer",
-        Export::Summary => text::summary_file(),
+#[derive(Clone, Copy)]
+struct Export {
+    kind: ExportKind,
+    scope: Scope,
+}
+
+impl Export {
+    /// `export:records:task:5` のような形
+    fn menu_id(self) -> String {
+        let kind = match self.kind {
+            ExportKind::Records => "records",
+            ExportKind::Summary => "summary",
+        };
+        let scope = match self.scope {
+            Scope::All => "all".into(),
+            Scope::Task(id) => format!("task:{id}"),
+            Scope::Step(id) => format!("step:{id}"),
+        };
+        format!("{MENU_EXPORT}{kind}:{scope}")
+    }
+
+    fn from_menu_id(id: &str) -> Option<Self> {
+        let (kind, scope) = id.strip_prefix(MENU_EXPORT)?.split_once(':')?;
+        let kind = match kind {
+            "records" => ExportKind::Records,
+            "summary" => ExportKind::Summary,
+            _ => return None,
+        };
+        let scope = match scope.split_once(':') {
+            None => Scope::All,
+            Some(("task", id)) => Scope::Task(id.parse().ok()?),
+            Some(("step", id)) => Scope::Step(id.parse().ok()?),
+            Some(_) => return None,
+        };
+        Some(Self { kind, scope })
+    }
+}
+
+/// 名前を、ファイル名に使える形にする
+fn file_name_part(name: &str) -> String {
+    let safe = |c: char| match c {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+        c if c.is_control() => '_',
+        c => c,
     };
+    name.chars().take(40).map(safe).collect()
+}
+
+/// 保存する場所を選んでもらって、CSV に書き出す。メインスレッドで呼ぶ（macOS では、そこでしか画面を作れない）
+fn export(app: &AppHandle, what: Export) {
+    let (names, today) = with_inner(app, |inner| {
+        let hour = inner.settings.day_start_hour();
+        let tracker = inner.work.tracker()?;
+        let today = tracker.today(hour, SystemTime::now()).ok()?;
+        Some((tracker.scope_names(what.scope).ok()?, today))
+    })
+    .unwrap_or_default();
+    let mut name = match what.kind {
+        ExportKind::Records => "timer",
+        ExportKind::Summary => text::summary_file(),
+    }
+    .to_string();
+    for part in names.iter().chain([&today]) {
+        name.push('-');
+        name.push_str(&file_name_part(part));
+    }
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(text::export_title())
         .add_filter("CSV", &["csv"])
-        .set_file_name(format!("{name}-{}.csv", today.unwrap_or_default()));
+        .set_file_name(format!("{name}.csv"));
     // 親を決めないと、最前面のメインのウィンドウの裏に隠れる
     if let Some(window) = app.get_webview_window(MAIN) {
         dialog = dialog.set_parent(&window);
@@ -976,7 +1044,7 @@ fn export(app: &AppHandle, kind: Export) {
         let Some(file) = file.await else {
             return;
         };
-        if let Err(error) = write_csv(&app, kind, file.path()) {
+        if let Err(error) = write_csv(&app, what, file.path()) {
             let _ = app
                 .clone()
                 .run_on_main_thread(move || show_export_error(&app, &error));
@@ -984,16 +1052,16 @@ fn export(app: &AppHandle, kind: Export) {
     });
 }
 
-fn write_csv(app: &AppHandle, kind: Export, path: &Path) -> Result<(), String> {
+fn write_csv(app: &AppHandle, what: Export, path: &Path) -> Result<(), String> {
     let csv = with_inner(app, |inner| {
         let hour = inner.settings.day_start_hour();
         let tracker = inner.work.tracker()?;
-        Some(match kind {
-            Export::Records => tracker
-                .records(hour)
+        Some(match what.kind {
+            ExportKind::Records => tracker
+                .records(what.scope, hour)
                 .map(|records| export::csv(&records, &text::csv_labels())),
-            Export::Summary => tracker
-                .reviews(hour, SystemTime::now())
+            ExportKind::Summary => tracker
+                .reviews(what.scope, hour, SystemTime::now())
                 .map(|reviews| export::summary_csv(&reviews, &text::summary_header())),
         })
     });
@@ -1021,10 +1089,10 @@ fn show_export_error(app: &AppHandle, error: &str) {
 fn on_menu(app: &AppHandle, id: &str) {
     if id == MENU_WAVE {
         let _ = app.emit_to(MAIN, "open-wave", ());
-    } else if id == MENU_EXPORT_RECORDS {
-        export(app, Export::Records);
-    } else if id == MENU_EXPORT_SUMMARY {
-        export(app, Export::Summary);
+    } else if id.starts_with(MENU_EXPORT) {
+        if let Some(what) = Export::from_menu_id(id) {
+            export(app, what);
+        }
     } else if id == MENU_TOP_MOST {
         toggle_top_most(app);
     } else if id == MENU_TIMER_AT_BOTTOM {
@@ -1117,6 +1185,7 @@ pub fn run() {
             set_list_open,
             show_menu,
             show_release_menu,
+            show_export_menu,
             page_ready,
             overlay_done,
             dismiss_alert,

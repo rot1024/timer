@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use rusqlite::{params, OptionalExtension, Result};
 use serde::Serialize;
 
-use super::{millis, Tracker, SPANS};
+use super::{millis, Scope, Tracker, SPANS};
 
 /// 自分の工程の記録がこれより少ないうちは、前の TODO の同じ名前の工程も目安に使う
 const OWN_SAMPLES: usize = 3;
@@ -551,15 +551,25 @@ impl Tracker {
         Ok(Some(book.review(row, &book.samples(), pace)))
     }
 
-    /// 消していない全部の TODO のまとめ（作った順）
-    pub fn reviews(&self, hour: u32, now: SystemTime) -> Result<Vec<Review>> {
+    /// 消していない TODO のまとめ（作った順）。範囲が工程なら、その工程だけ
+    pub fn reviews(&self, scope: Scope, hour: u32, now: SystemTime) -> Result<Vec<Review>> {
         let book = self.book(LOCAL, hour, now)?;
         let samples = book.samples();
-        Ok(book
+        let (task, step) = scope.ids();
+        let task = task.or_else(|| Some(book.steps.iter().find(|s| Some(s.id) == step)?.task));
+        let mut reviews: Vec<Review> = book
             .tasks
             .iter()
+            .filter(|row| scope == Scope::All || Some(row.id) == task)
             .map(|task| book.review(task, &samples, Pace::default()))
-            .collect())
+            .collect();
+        if step.is_some() {
+            for review in &mut reviews {
+                review.steps.retain(|s| Some(s.id) == step);
+                review.other = 0;
+            }
+        }
+        Ok(reviews)
     }
 
     fn pace(&self, book: &Book, task: &TaskRow) -> Result<Pace> {
@@ -1090,6 +1100,36 @@ mod tests {
     }
 
     #[test]
+    fn exports_only_what_is_in_the_scope() {
+        let t = tracker(2);
+        add_task(&t, 2, 2);
+        work(&t, 10, Some(1), at(1, 0), 60);
+        work(&t, 11, None, at(1, 2), 30);
+        work(&t, 20, Some(1), at(1, 3), 10);
+        t.conn
+            .execute_batch(
+                "INSERT INTO entries (task_id, started_at, ended_at) VALUES (1, 0, 60000);
+                 INSERT INTO entries (started_at, ended_at, rest) VALUES (60000, 120000, 1);",
+            )
+            .unwrap();
+        let count = |scope| t.records_in(UTC, scope, 0).unwrap().len();
+        assert_eq!(count(Scope::All), 5);
+        assert_eq!(count(Scope::Task(1)), 3);
+        assert_eq!(count(Scope::Step(11)), 1);
+        let summary = |scope| -> Vec<_> {
+            let reviews = t.reviews(scope, 0, time(at(2, 0))).unwrap();
+            let steps = |r: Review| r.steps.into_iter().map(|s| s.id).collect::<Vec<_>>();
+            reviews.into_iter().map(|r| (r.other, steps(r))).collect()
+        };
+        assert_eq!(summary(Scope::All), [(60, vec![10, 11]), (0, vec![20, 21])]);
+        assert_eq!(summary(Scope::Task(1)), [(60, vec![10, 11])]);
+        assert_eq!(summary(Scope::Step(11)), [(0, vec![11])]);
+        assert_eq!(t.scope_names(Scope::All).unwrap(), [""; 0]);
+        assert_eq!(t.scope_names(Scope::Task(2)).unwrap(), ["t2"]);
+        assert_eq!(t.scope_names(Scope::Step(11)).unwrap(), ["t1", "表紙"]);
+    }
+
+    #[test]
     fn a_new_task_borrows_the_pace_of_the_others() {
         let mut t = tracker(1);
         done(&t, 10, 1, at(1, 0), 120);
@@ -1114,7 +1154,7 @@ mod tests {
         assert_eq!((r.steps[0].done, r.steps[1].done), (2, 1));
         assert_eq!(r.steps[1].remaining, Some(Range::default()));
         assert_eq!(r.days, ["2026-12-01"]);
-        assert_eq!(t.reviews(0, time(at(2, 0))).unwrap().len(), 1);
+        assert_eq!(t.reviews(Scope::All, 0, time(at(2, 0))).unwrap().len(), 1);
     }
 
     #[test]
